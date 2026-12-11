@@ -67,7 +67,8 @@ function Header({ onSettings }) {
           <${StatusDot} ok=${connection === "open"} label="PC" title="Compagnon PC" />
           <${StatusDot} ok=${status.lcu} label="LoL" title="Client League of Legends" />
           <${StatusDot} ok=${status.rose} label="Rose" title="Rose (changeur de skins)" />
-          <${StatusDot} ok=${status.plugin} label="Plugin" title="Plugin LolMobil-Remote dans le client" />
+          ${status.plugin &&
+          html`<${StatusDot} ok=${true} label="Plugin" title="Plugin LolMobil-Remote dans le client (facultatif)" />`}
         </div>
       </div>
     </div>
@@ -101,16 +102,15 @@ function Settings({ onClose }) {
         <div>Connexion : ${remoteMode ? "à distance (chiffrée de bout en bout)" : "Wi-Fi local"}</div>
         ${!remoteMode &&
         html`<div>Accès à distance : ${status.relay ? "prêt ✓" : "non configuré"}</div>`}
-        <div>Rose : ${status.rose ? "connecté ✓" : "non détecté"}</div>
+        <div>Rose : ${status.rose ? "connecté ✓ (tous les skins)" : "non détecté (skins possédés seulement)"}</div>
         <div>
-          Plugin LolMobil-Remote :
+          Plugin LolMobil-Remote (facultatif) :
           ${status.plugin ? `actif ✓ (v${status.pluginVersion || "?"})` : "inactif"}
         </div>
-        ${!status.plugin &&
-        html`<p class="muted">
-          Sans le plugin, seuls les skins possédés peuvent être choisis. Le compagnon l'installe
-          automatiquement dans Rose ; redémarre ensuite le client LoL.
-        </p>`}
+        <p class="muted">
+          Avec Rose lancé sur le PC, tous les skins et chromas se choisissent ici. Le plugin ne sert qu'à
+          afficher aussi le skin choisi dans le client du PC.
+        </p>
       </div>
       ${android && html`<${AndroidSettings} android=${android} />`}
       ${android &&

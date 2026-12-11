@@ -12,6 +12,14 @@ import (
 // roseUninstallKey is the Inno Setup key of Rose's installer (its AppId).
 const roseUninstallKey = `SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{A1B2C3D4-E5F6-7890-ABCD-EF1234567890}_is1`
 
+// roseRuntimePluginDirs is where an installed Rose runs Pengu Loader from.
+func roseRuntimePluginDirs() []string {
+	if local := os.Getenv("LOCALAPPDATA"); local != "" {
+		return []string{filepath.Join(local, "Rose", "Pengu Loader", "plugins")}
+	}
+	return nil
+}
+
 func roseInstallDirs() []string {
 	var dirs []string
 	for _, root := range []registry.Key{registry.LOCAL_MACHINE, registry.CURRENT_USER} {

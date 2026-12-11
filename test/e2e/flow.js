@@ -67,14 +67,28 @@ const shot = (p, n) => p.screenshot({ path: `${OUT}/${n}.png` });
   await phone.waitForSelector('.skin img');
   await phone.waitForTimeout(500);
   await shot(phone, '08-skins-noplugin');
-  // Owned skin without plugin -> LCU PATCH
+  // Owned skin: selected in the client (and told to Rose)
   await phone.click('.skin:has-text("Gardienne des étoiles Ahri")');
-  await phone.waitForTimeout(600);
-  // Fake client + plugin
+  await phone.waitForSelector('.rose-line:has-text("Gardienne des étoiles Ahri")', { timeout: 8000 });
+  const roseState = async () => (await fetch('http://127.0.0.1:29999/mock/rose-state')).json();
+  // Rose alone, as in Rose 1.6: its own skin monitor in the client and no
+  // LolMobil plugin. Any skin is chosen through Rose's bridge, and the
+  // client's carousel (still on the owned skin) does not take it back.
   const client = await browser.newPage({ viewport: { width: 700, height: 400 } });
   client.on('console', m => console.log('[client]', m.text()));
   await client.goto('http://127.0.0.1:29999/mock/client');
   await client.waitForSelector('.skin-selection-item');
+  await client.waitForFunction(() => document.querySelector('.skin-name-text').textContent === 'Gardienne des étoiles Ahri', null, { timeout: 8000 });
+  await phone.waitForTimeout(800);
+  await phone.click('.skin:has-text("Pulsefire Ahri")');
+  await phone.waitForSelector('.rose-line:has-text("Pulsefire Ahri")', { timeout: 8000 });
+  await phone.waitForTimeout(1500);
+  let rs = await roseState();
+  if (rs.injectSkinId !== 103005) throw new Error('Rose would inject ' + JSON.stringify(rs));
+  if (await client.textContent('.skin-name-text') !== 'Gardienne des étoiles Ahri') throw new Error('carousel moved without the plugin');
+  await shot(phone, '08b-skins-rose-only');
+  console.log('Rose without plugin OK:', JSON.stringify(rs));
+  // Fake client + plugin (optional: the carousel follows the phone)
   const plugin = fs.readFileSync(process.env.PLUGIN, 'utf8').replace('__LOLMOBIL_PORT__', '8787');
   await client.addScriptTag({ content: plugin });
   await phone.waitForSelector('.dot.ok:has-text("Plugin")', { timeout: 10000 });
@@ -90,8 +104,17 @@ const shot = (p, n) => p.screenshot({ path: `${OUT}/${n}.png` });
   await phone.click('.skin:has-text("PROJET : Ahri")');
   await client.waitForFunction(() => document.querySelector('.skin-name-text').textContent === 'PROJET : Ahri', null, { timeout: 8000 });
   await phone.waitForSelector('.chroma');
-  await phone.click('.chroma >> nth=1');
-  await phone.waitForSelector('.chroma.active', { timeout: 5000 });
+  await phone.click('.chroma:not(.default) >> nth=1');
+  await phone.waitForSelector('.chroma.active:not(.default)', { timeout: 5000 });
+  rs = await roseState();
+  if (rs.injectSkinId !== 103051) throw new Error('Rose would not inject the chroma: ' + JSON.stringify(rs));
+  // Back to the plain skin
+  await phone.click('.chroma.default');
+  await phone.waitForSelector('.chroma.default.active', { timeout: 5000 });
+  rs = await roseState();
+  if (rs.injectSkinId !== 103003) throw new Error('Rose kept the chroma: ' + JSON.stringify(rs));
+  await phone.click('.chroma:not(.default) >> nth=1');
+  await phone.waitForSelector('.chroma.active:not(.default)', { timeout: 5000 });
   await shot(phone, '10-chroma');
   // Adjacent-only carousel
   await client.goto('http://127.0.0.1:29999/mock/client?adjacent');

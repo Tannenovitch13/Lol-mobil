@@ -22,13 +22,12 @@ runes et sorts.
    - iPhone ou sans l'appli : ouvre dans le navigateur l'adresse affichée par
      le compagnon (http://192.168.x.x:8787) et tape le code d'appairage.
 
-3. Avec Rose (skins non possédés) :
-   Le compagnon installe tout seul le plugin LolMobil-Remote dans les plugins
-   Pengu Loader de Rose (C:\Program Files\Rose\_internal\Pengu Loader\plugins).
-   Rose étant dans « Program Files », Windows demande une fois l'autorisation
-   (UAC) : accepte, puis redémarre le client LoL.
-   Installation manuelle : copie le dossier LolMobil-Remote de ce zip dans le
-   dossier « plugins » de Pengu Loader.
+3. Avec Rose (skins non possédés) : lance simplement Rose. Dès qu'il est
+   détecté, tous les skins et chromas se choisissent depuis le téléphone.
+   Le plugin LolMobil-Remote est facultatif (le carrousel du client suit le
+   téléphone) : le compagnon le met tout seul dans
+   %LOCALAPPDATA%\Rose\Pengu Loader\plugins, sans demander les droits
+   administrateur.
 
 4. Hors de chez toi (pas le même Wi-Fi, 4G) : rien à configurer. Scanne une
    fois le QR code « Accès à distance » de la page d'appairage avec l'appli.

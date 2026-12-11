@@ -17,7 +17,10 @@ const PluginName = "LolMobil-Remote"
 // portPlaceholder is replaced by the companion port when installing.
 const portPlaceholder = "__LOLMOBIL_PORT__"
 
-// candidatePluginDirs lists Pengu Loader plugins folders, Rose's first.
+// candidatePluginDirs lists Pengu Loader plugins folders, Rose's first:
+// the one an installed Rose runs Pengu from (%LOCALAPPDATA%\Rose\Pengu
+// Loader, writable, made for added plugins), then the copy in its install
+// folder, which Rose copies over the first one at each start.
 func candidatePluginDirs(configured string) []string {
 	var dirs []string
 	add := func(d string) {
@@ -33,6 +36,9 @@ func candidatePluginDirs(configured string) []string {
 		dirs = append(dirs, d)
 	}
 	add(configured)
+	for _, d := range roseRuntimePluginDirs() {
+		add(d)
+	}
 	for _, root := range roseInstallDirs() {
 		add(filepath.Join(root, "_internal", "Pengu Loader", "plugins"))
 		add(filepath.Join(root, "Pengu Loader", "plugins"))

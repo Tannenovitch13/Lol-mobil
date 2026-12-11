@@ -18,7 +18,6 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
-	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -162,7 +161,7 @@ func run() error {
 	connector.OnEvent = srv.OnLCUEvent
 	connector.OnStatus = srv.OnLCUStatus
 	bridge.OnMessage = srv.OnRoseMessage
-	bridge.OnStatus = func(bool, int) { srv.BroadcastStatus() }
+	bridge.OnStatus = func(connected bool, _ int) { srv.OnRoseStatus(connected) }
 	hub.OnStatus = func(bool, string) { srv.BroadcastStatus() }
 	hub.OnMessage = srv.OnPluginMessage
 
@@ -276,21 +275,21 @@ func remoteLink(cfg *config.Config) string {
 	return link
 }
 
+// installPlugin puts the optional LolMobil-Remote plugin in Rose's Pengu
+// Loader. It only makes the client's carousel follow the phone: with Rose,
+// every skin can be chosen without it. Never asks for administrator rights.
 func installPlugin(cfg *config.Config) {
 	dirs := pengu.FindPluginDirs(cfg.PenguPluginsDir)
 	if len(dirs) == 0 {
-		log.Printf("[Plugin] Rose / Pengu Loader introuvable : plugin LolMobil-Remote non installé. " +
-			"Les skins possédés restent sélectionnables. Avec Rose, relance avec -pengu-plugins \"<dossier plugins de Pengu>\".")
+		log.Printf("[Plugin] Pengu Loader de Rose introuvable : plugin LolMobil-Remote (facultatif) non installé.")
 		return
 	}
 	for _, dir := range dirs {
 		changed, err := pengu.Install(lolmobil.Plugin(), dir, cfg.Port)
 		switch {
 		case errors.Is(err, pengu.ErrNeedsAdmin):
-			log.Printf("[Plugin] %s est protégé (Program Files) : Windows va demander l'autorisation d'installer le plugin LolMobil-Remote.", dir)
-			if err := runElevated([]string{"-install-plugin-only", "-pengu-plugins", dir, "-port", strconv.Itoa(cfg.Port)}); err != nil {
-				log.Printf("[Plugin] Installation refusée (%v). Lance le compagnon en administrateur, ou copie le dossier LolMobil-Remote dans %s.", err, dir)
-			}
+			log.Printf("[Plugin] %s demande les droits administrateur : plugin non mis à jour là (facultatif). "+
+				"Pour le faire : LolMobil-Companion.exe -install-plugin-only -pengu-plugins \"%s\" en administrateur.", dir, dir)
 		case err != nil:
 			log.Printf("[Plugin] %v", err)
 		case changed:
@@ -301,7 +300,8 @@ func installPlugin(cfg *config.Config) {
 	}
 }
 
-// installPluginOnly runs in the elevated copy started by runElevated.
+// installPluginOnly installs the plugin into one folder and exits (run it as
+// administrator for a folder in Program Files).
 func installPluginOnly(dir string, port int) error {
 	if dir == "" {
 		return errors.New("-install-plugin-only needs -pengu-plugins")

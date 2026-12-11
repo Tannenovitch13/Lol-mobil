@@ -59,6 +59,7 @@ type Server struct {
 	itemsMu       sync.Mutex
 	finalItemIDs  map[int]bool // completed items (client data, per session)
 	staticData    staticCache  // trimmed game data, per client session
+	picker        rosePicker   // skin chosen on the phone for Rose
 }
 
 // client is one connected phone, on the Wi-Fi (websocket) or through the
@@ -408,6 +409,8 @@ type inbound struct {
 	Owned      bool   `json:"owned"`
 	ChromaID   int64  `json:"chromaId"`
 	BaseSkinID int64  `json:"baseSkinId"`
+	SkinName   string `json:"skinName"`   // select-chroma: the skin's name
+	HasChromas bool   `json:"hasChromas"` // select-skin
 
 	// settings
 	AutoAccept  *bool   `json:"autoAccept"`
@@ -723,97 +726,98 @@ func (c *client) handleSettings(msg inbound) {
 	}
 }
 
-// handleSelectSkin picks a skin in champion select. Through the plugin, the
-// carousel moves to the skin, which is how Rose learns which skin to inject
-// (and how the client selects an owned skin). Without the plugin, owned
-// skins are still selected through the LCU API.
+// handleSelectSkin picks a skin in champion select. With Rose running, any
+// skin can be chosen: Rose is told through its bridge (see rosepick.go).
+// Owned skins are also selected in the client, so they show there and work
+// without Rose.
 func (c *client) handleSelectSkin(msg inbound) {
-	if connected, _ := c.s.Plugin.Connected(); connected {
-		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	s := c.s
+	var patchStatus int
+	var patchBody json.RawMessage
+	var patchErr error
+	if msg.Owned {
+		patchStatus, patchBody, patchErr = s.patchMySelection(msg.SkinID)
+	}
+	patched := msg.Owned && patchErr == nil && patchStatus < 300
+	if s.Rose.Connected() {
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 		defer cancel()
-		res, err := c.s.Plugin.Call(ctx, map[string]any{
-			"type":       "select-skin",
-			"skinId":     msg.SkinID,
-			"championId": msg.ChampionID,
-			"name":       msg.Name,
-			"tilePath":   msg.TilePath,
-			"index":      msg.Index,
-			"owned":      msg.Owned,
-		})
-		if err == nil {
-			var parsed struct {
-				OK    bool   `json:"ok"`
-				Error string `json:"error"`
-			}
-			_ = json.Unmarshal(res, &parsed)
-			if parsed.OK || !msg.Owned {
-				status := 200
-				if !parsed.OK {
-					status = 409
-				}
-				c.respond(msg.ID, status, res, parsed.Error)
-				return
-			}
-		} else if !msg.Owned {
-			c.respond(msg.ID, 504, nil, "Le plugin n'a pas répondu: "+err.Error())
+		confirmed, err := s.roseSelect(ctx, msg.ChampionID, msg.SkinID, msg.SkinID, msg.Name, msg.HasChromas)
+		if err != nil && !patched {
+			c.respond(msg.ID, 502, nil, "Rose : "+err.Error())
 			return
 		}
-	}
-	if !msg.Owned {
-		c.respond(msg.ID, 409, nil, "Skin non possédé : il faut Rose avec le plugin LolMobil-Remote actif dans le client")
+		if err == nil && !msg.Owned {
+			go s.moveCarousel(msg)
+		}
+		c.respond(msg.ID, 200, mustJSON(map[string]any{"ok": true, "rose": err == nil, "confirmed": confirmed}), "")
 		return
 	}
-	c.patchSelectedSkin(msg.ID, msg.SkinID)
+	if msg.Owned {
+		c.respondPatch(msg.ID, patchStatus, patchBody, patchErr)
+		return
+	}
+	c.respond(msg.ID, 409, nil, "Skin non possédé : lance Rose sur le PC pour l'utiliser")
 }
 
-func (c *client) patchSelectedSkin(id int64, skinID int64) {
-	cl := c.s.LCU.Client()
+// patchMySelection selects an owned skin or chroma in the client.
+func (s *Server) patchMySelection(skinID int64) (int, json.RawMessage, error) {
+	cl := s.LCU.Client()
 	if cl == nil {
-		c.respond(id, 503, nil, "Client League non connecté")
-		return
+		return 0, nil, errText("Client League non connecté")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	body := mustJSON(map[string]any{"selectedSkinId": skinID})
 	resp, err := cl.Do(ctx, http.MethodPatch, "/lol-champ-select/v1/session/my-selection", body)
 	if err != nil {
-		c.respond(id, 502, nil, err.Error())
-		return
+		return 0, nil, err
 	}
-	c.respond(id, resp.Status, resp.Body, "")
+	return resp.Status, resp.Body, nil
 }
 
-// handleSelectChroma forwards a chroma choice: to Rose (which injects
-// unowned chromas) like its ChromaWheel does, and to the client for owned
-// ones.
+func (c *client) respondPatch(id int64, status int, body json.RawMessage, err error) {
+	switch {
+	case err != nil && status == 0:
+		c.respond(id, 503, nil, err.Error())
+	case err != nil:
+		c.respond(id, 502, nil, err.Error())
+	default:
+		c.respond(id, status, body, "")
+	}
+}
+
+// handleSelectChroma picks a chroma: in the client when owned, and through
+// Rose (which injects it, owned or not) when Rose runs.
 func (c *client) handleSelectChroma(msg inbound) {
-	roseErr := error(nil)
-	sentToRose := false
-	if c.s.Rose.Connected() {
-		roseErr = c.s.Rose.Send(map[string]any{
-			"type":       "chroma-selection",
-			"skinId":     msg.ChromaID,
-			"chromaId":   msg.ChromaID,
-			"chromaName": msg.Name,
-			"championId": msg.ChampionID,
-			"baseSkinId": msg.BaseSkinID,
-			"timestamp":  time.Now().UnixMilli(),
-		})
-		sentToRose = roseErr == nil
+	s := c.s
+	var patchStatus int
+	var patchBody json.RawMessage
+	var patchErr error
+	if msg.Owned {
+		patchStatus, patchBody, patchErr = s.patchMySelection(msg.ChromaID)
+	}
+	patched := msg.Owned && patchErr == nil && patchStatus < 300
+	if s.Rose.Connected() {
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancel()
+		skinName := msg.SkinName
+		if skinName == "" {
+			skinName = msg.Name
+		}
+		confirmed, err := s.roseSelect(ctx, msg.ChampionID, msg.ChromaID, msg.BaseSkinID, skinName, true)
+		if err != nil && !patched {
+			c.respond(msg.ID, 502, nil, "Rose : "+err.Error())
+			return
+		}
+		c.respond(msg.ID, 200, mustJSON(map[string]any{"ok": true, "rose": err == nil, "confirmed": confirmed}), "")
+		return
 	}
 	if msg.Owned {
-		c.patchSelectedSkin(msg.ID, msg.ChromaID)
+		c.respondPatch(msg.ID, patchStatus, patchBody, patchErr)
 		return
 	}
-	if sentToRose {
-		c.respond(msg.ID, 200, mustJSON(map[string]any{"ok": true, "via": "rose"}), "")
-		return
-	}
-	errText := "Chroma non possédé : Rose doit être lancé"
-	if roseErr != nil {
-		errText = roseErr.Error()
-	}
-	c.respond(msg.ID, 409, nil, errText)
+	c.respond(msg.ID, 409, nil, "Chroma non possédé : lance Rose sur le PC pour l'utiliser")
 }
 
 // ---------------------------------------------------------------- fan-out
@@ -943,6 +947,12 @@ func (s *Server) OnLCUStatus(cl *lcu.Client) {
 
 // OnLCUEvent relays an LCU event to the phones following its URI.
 func (s *Server) OnLCUEvent(ev lcu.Event) {
+	if ev.URI == "/lol-gameflow/v1/gameflow-phase" {
+		var phase string
+		if ev.EventType == "Delete" || (json.Unmarshal(ev.Data, &phase) == nil && rose.EndsGame(phase)) {
+			s.picker.clear("game over")
+		}
+	}
 	if ev.URI == "/lol-matchmaking/v1/ready-check" {
 		s.maybeAutoAccept(ev)
 	}
@@ -1088,7 +1098,8 @@ func (s *Server) maybeAutoBuild(ev lcu.Event) {
 }
 
 // OnRoseMessage relays a Rose broadcast.
-func (s *Server) OnRoseMessage(_ string, raw json.RawMessage) {
+func (s *Server) OnRoseMessage(msgType string, raw json.RawMessage) {
+	s.roseEvent(msgType, raw)
 	s.broadcast(map[string]any{"type": "rose", "msg": raw})
 }
 

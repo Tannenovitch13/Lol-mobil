@@ -58,6 +58,18 @@ async function load() {
   } catch (e) {}
 }
 setInterval(load, 1000); load();
+// The client's carousel follows the selected skin (my-selection).
+let lastSelected = 0;
+setInterval(async () => {
+  try {
+    const { skinId } = await (await fetch("/mock/selected")).json();
+    if (skinId && skinId !== lastSelected) {
+      lastSelected = skinId;
+      const i = skins.findIndex((s) => s.id === skinId);
+      if (i >= 0 && i !== selected) { selected = i; render(); }
+    }
+  } catch (e) {}
+}, 500);
 
 // Miniature ROSE-SkinMonitor: reports the displayed name to Rose when it
 // changes, and adopts the name Rose echoes back (like the real plugin).
@@ -82,6 +94,17 @@ func (m *mock) serveFakeClient(w http.ResponseWriter, r *http.Request) bool {
 	case "/mock/client":
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		_, _ = w.Write([]byte(fakeClientPage))
+		return true
+	case "/mock/selected":
+		m.mu.Lock()
+		selected := 0
+		if m.session != nil && m.phase == "ChampSelect" {
+			if cell := m.myCell(); cell != nil {
+				selected, _ = cell["selectedSkinId"].(int)
+			}
+		}
+		m.mu.Unlock()
+		writeJSON(w, 200, map[string]any{"skinId": selected})
 		return true
 	case "/mock/skins":
 		m.mu.Lock()

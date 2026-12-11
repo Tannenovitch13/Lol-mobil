@@ -126,6 +126,7 @@ func clone(v any) any {
 
 func (m *mock) setPhase(p string) {
 	m.phase = p
+	rose.phase(p)
 	m.gen++
 	m.emit("/lol-gameflow/v1/gameflow-phase", p)
 	m.emit("/lol-gameflow/v1/session", m.gameflowSession())
@@ -217,6 +218,7 @@ func (m *mock) startChampSelect(aram bool) {
 	m.myChamp = 0
 	m.skinID = 0
 	m.subset = nil
+	rose.champSelect()
 	positions := []string{"top", "jungle", "middle", "bottom", "utility"}
 	names := []string{"Coéquipier", "JungleKing", "", "BotLaner", "Supp0rt"}
 	var myTeam, theirTeam []any
@@ -272,6 +274,10 @@ func (m *mock) startChampSelect(aram bool) {
 	m.emit("/lol-champ-select/v1/session", m.session)
 	m.emit("/lol-champ-select/v1/skin-carousel-skins", m.skins())
 	m.setPhase("ChampSelect")
+	if aram {
+		// ARAM: the champion is given, Rose sees it locked at once.
+		rose.lock(m.myChamp)
+	}
 }
 
 // Champion cards: ARAM and ARAM: Mayhem since 2025. Everyone is dealt 2
@@ -284,6 +290,7 @@ const subsetURI = "/lol-lobby-team-builder/champ-select/v1/subset-champion-list"
 func (m *mock) startCardChampSelect() {
 	m.myChamp = 0
 	m.skinID = 0
+	rose.champSelect()
 	m.subset = []int{}
 	names := []string{"Coéquipier", "JungleKing", "", "BotLaner", "Supp0rt"}
 	var myTeam, picks []any
@@ -347,6 +354,7 @@ func (m *mock) cardsDone() {
 func (m *mock) startCustomChampSelect() {
 	m.myChamp = 0
 	m.skinID = 0
+	rose.champSelect()
 	m.subset = nil
 	me := m.cell(2, 0, "", "")
 	me["spell1Id"], me["spell2Id"] = m.spell1, m.spell2
@@ -480,6 +488,7 @@ func (m *mock) setCellChamp(cellID, champID int) {
 	if cellID == 2 {
 		m.myChamp = champID
 		m.emit("/lol-champ-select/v1/skin-carousel-skins", m.skins())
+		rose.lock(champID)
 	}
 }
 
@@ -580,6 +589,10 @@ var (
 )
 
 func (m *mock) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/mock/rose-state" {
+		serveRoseState(w)
+		return
+	}
 	if r.URL.Path == "/mock/broker-stop" {
 		stopBroker(w, r)
 		return

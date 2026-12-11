@@ -43,23 +43,25 @@ intermédiaire qui ne voit que des données chiffrées.
         ▼
  LolMobil Companion (PC, un seul .exe)
         ├──► Client League (API locale « LCU ») : salon, file, sélection, runes, sorts…
-        ├──► Rose (son pont WebSocket local) : skin détecté, chromas
-        └──► Plugin LolMobil-Remote (dans le client, via Pengu Loader) : carrousel de skins
+        ├──► Rose (son pont WebSocket local) : skin et chroma à injecter
+        └──► Plugin LolMobil-Remote (facultatif, dans le client) : le carrousel suit le téléphone
 ```
 
-### Pourquoi un plugin pour Rose ?
+### Comment le skin choisi arrive à Rose
 
-Rose ne lit pas le skin choisi dans l'API du client : son plugin `ROSE-SkinMonitor` lit **le nom du
-skin affiché dans le carrousel** de la sélection des champions, et le compare en continu. Envoyer un skin
-directement à Rose ne marche donc pas : le moniteur le remplace aussitôt par celui que le carrousel
-affiche.
+Dès que Rose tourne sur le PC, **tous les skins et chromas** se choisissent depuis le téléphone, sans rien
+installer dans le client. Le compagnon envoie le choix au pont de Rose avec le message de sa propre roue
+de chromas (`chroma-selection`, qui accepte aussi l'id d'un skin), et Rose l'injecte au lancement de la
+partie (il sélectionne lui-même les skins possédés dans le client).
 
-LolMobil fait donc comme un humain : le plugin `LolMobil-Remote` (installé automatiquement à côté des
-plugins de Rose) **fait défiler le carrousel du client jusqu'au skin choisi sur le téléphone**. Rose voit
-ce skin comme si tu l'avais cliqué. Le client sélectionne aussi directement les skins que tu possèdes.
-Les chromas sont transmis au pont de Rose avec le même message que sa roue de chromas (`chroma-selection`).
+Rose oublie ce choix quand le champion est verrouillé (il reprend alors le skin du carrousel) et quand il
+redémarre : le compagnon le lui renvoie. Si tu changes ensuite de skin dans le client du PC, c'est ce
+choix-là qui compte. Envoyer un nom de skin (`{"skin": …}`) ne marcherait pas : le moniteur de Rose dans
+le client le remplace aussitôt par celui du carrousel.
 
-Sans Rose, tout le reste fonctionne, et tu peux choisir les skins que tu possèdes.
+Le plugin `LolMobil-Remote` est facultatif : il fait seulement défiler le carrousel du client jusqu'au skin
+choisi, pour le voir aussi sur le PC. Sans Rose, tout le reste fonctionne, et tu peux choisir les skins
+que tu possèdes.
 
 ## Installation
 
@@ -81,12 +83,10 @@ développement, ouvre l'onglet **Actions**, choisis le dernier build réussi, pu
 2. Au premier lancement, la page `http://127.0.0.1:8787/pair` s'ouvre dans le navigateur. Elle affiche
    l'adresse du PC, un **code d'appairage** à 6 chiffres et un QR code. Tu peux la rouvrir depuis l'icône
    (« Connecter un téléphone »).
-3. **Avec Rose** : le compagnon copie le plugin `LolMobil-Remote` dans
-   `C:\Program Files\Rose\_internal\Pengu Loader\plugins`. Comme ce dossier est protégé, Windows
-   affiche une fois une demande d'autorisation (UAC) : accepte-la, puis **redémarre le client LoL**. La
-   pastille « Plugin » passe alors au vert dans l'appli.
-   - Pengu Loader installé ailleurs : `LolMobil-Companion.exe -pengu-plugins "D:\...\plugins"` (le chemin
-     est retenu), ou copie le dossier `LolMobil-Remote` du zip dans ce dossier `plugins`.
+3. **Avec Rose** : rien à faire, lance simplement Rose. La pastille « Rose » passe au vert dans l'appli et
+   tous les skins deviennent disponibles. Le compagnon ajoute aussi le plugin facultatif
+   `LolMobil-Remote` dans `%LOCALAPPDATA%\Rose\Pengu Loader\plugins` (là où Rose lance Pengu Loader,
+   sans droits administrateur) ; il se charge au prochain démarrage du client LoL.
 
 Laisse le compagnon tourner pendant que tu joues (ou coche « Démarrer avec Windows »).
 

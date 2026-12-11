@@ -861,6 +861,11 @@ input {
   border-color: var(--gold);
   box-shadow: 0 0 8px rgba(200, 170, 110, 0.7);
 }
+.chroma.default {
+  background: #1e2328;
+  color: var(--muted);
+  font-size: 0.8rem;
+}
 .chroma.unowned {
   outline: 1px dashed rgba(232, 64, 87, 0.7);
   outline-offset: 2px;
