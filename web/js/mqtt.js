@@ -93,6 +93,8 @@ export class MqttClient {
             resolve();
           } else if (type === 3) {
             this.handlePublish(flags, body);
+          } else if (type === 13) {
+            this.lastPong = Date.now();
           }
         });
       };
@@ -142,10 +144,23 @@ export class MqttClient {
     if (this.onmessage) this.onmessage(topic, dec.decode(rest));
   }
 
+  // PINGREQ every 2/3 of the keepalive; no PINGRESP for 1.5 keepalives
+  // means a dead connection: close it (onclose then reconnects).
   startPing() {
     clearInterval(this.pingTimer);
-    const every = ((this.options.keepAlive || 30) * 1000 * 2) / 3;
-    this.pingTimer = setInterval(() => this.send(new Uint8Array([0xc0, 0])), every);
+    const keep = (this.options.keepAlive || 30) * 1000;
+    this.lastPong = Date.now();
+    this.pingTimer = setInterval(() => {
+      if (Date.now() - this.lastPong > keep * 1.5) {
+        try {
+          this.ws.close();
+        } catch (e) {
+          /* ignore */
+        }
+        return;
+      }
+      this.send(new Uint8Array([0xc0, 0]));
+    }, (keep * 2) / 3);
   }
 
   send(data) {

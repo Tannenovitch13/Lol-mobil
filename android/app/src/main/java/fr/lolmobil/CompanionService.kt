@@ -154,8 +154,7 @@ class CompanionService : Service() {
         handler.removeCallbacksAndMessages(null)
         socket?.close(1000, null)
         socket = null
-        mqtt?.close()
-        mqtt = null
+        closeMqtt()
         val nm = NotificationManagerCompat.from(this)
         nm.cancel(ID_READY)
         nm.cancel(ID_TURN)
@@ -264,6 +263,26 @@ class CompanionService : Service() {
         return if (custom.isNullOrEmpty()) MqttClient.DEFAULT_BROKERS else custom
     }
 
+    /** Ends the MQTT session, telling the PC (a clean close drops the will). */
+    private fun closeMqtt() {
+        val m = mqtt ?: return
+        mqtt = null
+        val r = remote
+        if (r != null && mqttId.isNotEmpty()) {
+            m.publish(Remote.topicPrefix(r.roomId) + "/host", JSONObject().put("t", "close").put("c", mqttId).toString())
+        }
+        m.close()
+    }
+
+    /** The PC is not on this broker (presence "0" or none): try the next one. */
+    private val presenceCheck = Runnable {
+        val m = mqtt
+        if (stopped || m == null || connected) return@Runnable
+        brokerIndex++
+        closeMqtt()
+        handler.postDelayed({ if (!stopped && mqtt == null && socket == null && !connecting) connect() }, 500L)
+    }
+
     private fun connectMqtt(r: Remote) {
         val list = brokers()
         val url = list[brokerIndex % list.size]
@@ -291,6 +310,8 @@ class CompanionService : Service() {
             // Retained: says right away whether the PC is online.
             client.subscribe("$prefix/presence")
             updateStatus()
+            handler.removeCallbacks(presenceCheck)
+            handler.postDelayed(presenceCheck, 6_000L)
         }
 
         override fun onMessage(client: MqttClient, topic: String, text: String) {
@@ -300,10 +321,13 @@ class CompanionService : Service() {
             if (topic == "$prefix/presence") {
                 connected = text == "1"
                 if (connected) {
+                    handler.removeCallbacks(presenceCheck)
                     client.publish("$prefix/host", JSONObject().put("t", "open").put("c", mqttId).toString())
                     sendMessage(observeMessage())
                 } else {
                     lcuConnected = false
+                    handler.removeCallbacks(presenceCheck)
+                    handler.postDelayed(presenceCheck, 6_000L)
                 }
                 updateStatus()
                 return
@@ -419,19 +443,57 @@ class CompanionService : Service() {
         r.open(text)?.let { handle(it) }
     }
 
+    /** Companion version, from its hello ("" before). */
+    private var companionVersion = ""
+    private var readyRequestId = -1
+    private var readyAction = ""
+
+    private val readyTimeout = Runnable {
+        if (readyRequestId >= 0) {
+            readyRequestId = -1
+            showReadyResult("Échec", "Pas de réponse du PC")
+        }
+    }
+
+    /**
+     * Accepts or declines the match found. Companions 0.6+ check and retry
+     * next to the client and answer with the result; it is shown only then.
+     */
     private fun sendReadyCheck(action: String) {
-        val sent = connected && sendMessage(
-            JSONObject()
-                .put("type", "request")
-                .put("id", nextRequestId++)
-                .put("method", "POST")
-                .put("path", "$URI_READY/$action")
-        )
+        val id = nextRequestId++
+        val message = if (versionAtLeast(companionVersion, 0, 6)) {
+            JSONObject().put("type", "ready-check").put("id", id).put("action", action)
+        } else {
+            JSONObject().put("type", "request").put("id", id).put("method", "POST").put("path", "$URI_READY/$action")
+        }
+        if (!connected || !sendMessage(message)) {
+            showReadyResult("Échec", "Pas connecté au PC")
+            return
+        }
+        readyRequestId = id
+        readyAction = action
+        handler.removeCallbacks(readyTimeout)
+        handler.postDelayed(readyTimeout, 10_000L)
+    }
+
+    private fun onReadyResponse(message: JSONObject) {
+        handler.removeCallbacks(readyTimeout)
+        readyRequestId = -1
+        val status = message.optInt("status")
+        val error = message.optString("error")
         when {
-            !sent -> showReadyResult("Échec", "Pas connecté au PC")
-            action == "accept" -> showReadyResult("Partie acceptée ✓", "En attente des autres joueurs…")
+            status !in 200..299 -> showReadyResult("Échec", error.ifEmpty { "Erreur $status" })
+            readyAction == "accept" -> showReadyResult("Partie acceptée ✓", "En attente des autres joueurs…")
             else -> cancelReady()
         }
+    }
+
+    private fun versionAtLeast(version: String, major: Int, minor: Int): Boolean {
+        if (version.isEmpty() || !version[0].isDigit()) return version.isNotEmpty() // "dev"
+        val parts = version.split('.', '-').map { it.toIntOrNull() ?: 0 }
+        val a = parts.getOrElse(0) { 0 }
+        val b = parts.getOrElse(1) { 0 }
+        return a > major || (a == major && b >= minor)
     }
 
     private fun handle(text: String) {
@@ -442,6 +504,9 @@ class CompanionService : Service() {
         }
         when (message.optString("type")) {
             "hello" -> {
+                companionVersion = message.optString("version")
+                // A new session on the PC follows nothing yet.
+                sendMessage(observeMessage())
                 val name = message.optString("name")
                 if (name.isNotEmpty()) prefs.pcName = name
                 lcuConnected = message.optJSONObject("status")?.optBoolean("lcu") ?: false
@@ -452,6 +517,7 @@ class CompanionService : Service() {
                 updateStatus()
             }
             "event" -> onEvent(message.optString("uri"), message.opt("data"))
+            "response" -> if (message.optInt("id", -2) == readyRequestId) onReadyResponse(message)
         }
     }
 

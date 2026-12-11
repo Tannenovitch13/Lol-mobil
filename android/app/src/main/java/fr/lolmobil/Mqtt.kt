@@ -48,9 +48,19 @@ class MqttClient(
     private var connected = false
     private var finished = false
 
+    @Volatile
+    private var lastPong = 0L
+
+    // PINGREQ every 2/3 of the keepalive; no PINGRESP for 1.5 keepalives
+    // means a dead connection (nothing else would notice it).
     private val ping = object : Runnable {
         override fun run() {
             if (finished) return
+            if (System.currentTimeMillis() - lastPong > KEEPALIVE_S * 1500L) {
+                socket?.cancel()
+                finish()
+                return
+            }
             send(byteArrayOf(0xC0.toByte(), 0))
             main.postDelayed(this, KEEPALIVE_S * 2000L / 3)
         }
@@ -189,6 +199,7 @@ class MqttClient(
                 if (body.size >= 2 && body[1].toInt() == 0) {
                     main.post {
                         connected = true
+                        lastPong = System.currentTimeMillis()
                         main.removeCallbacks(timeout)
                         main.postDelayed(ping, KEEPALIVE_S * 2000L / 3)
                         listener.onConnected(this)
@@ -197,6 +208,7 @@ class MqttClient(
                     close()
                 }
             }
+            13 -> lastPong = System.currentTimeMillis() // PINGRESP
             3 -> { // PUBLISH
                 if (body.size < 2) return
                 val n = ((body[0].toInt() and 0xff) shl 8) or (body[1].toInt() and 0xff)

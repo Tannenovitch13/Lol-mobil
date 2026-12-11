@@ -21,6 +21,9 @@ type Session interface {
 	Deliver(data []byte)
 	// Close ends the session (phone gone or relay lost).
 	Close()
+	// Alive is false once the session cannot send any more: the next
+	// message from that phone then opens a new one.
+	Alive() bool
 }
 
 // Host keeps the companion connected to the relay as the room's host.
@@ -158,11 +161,20 @@ func (h *Host) write(conn *websocket.Conn, data []byte) error {
 	h.writeMu.Lock()
 	defer h.writeMu.Unlock()
 	_ = conn.SetWriteDeadline(time.Now().Add(15 * time.Second))
-	return conn.WriteMessage(websocket.TextMessage, data)
+	err := conn.WriteMessage(websocket.TextMessage, data)
+	if err != nil {
+		// A failed write breaks the connection for good: close it so the
+		// read loop ends and Run reconnects.
+		_ = conn.Close()
+	}
+	return err
 }
 
 func (h *Host) readLoop(conn *websocket.Conn) {
 	for {
+		// The relay answers the 25 s pings: a minute of silence means the
+		// connection is dead.
+		_ = conn.SetReadDeadline(time.Now().Add(60 * time.Second))
 		_, data, err := conn.ReadMessage()
 		if err != nil {
 			return
@@ -183,25 +195,27 @@ func (h *Host) readLoop(conn *websocket.Conn) {
 				s.Close()
 			}
 		case "msg":
-			h.mu.Lock()
-			s := h.sessions[f.C]
-			h.mu.Unlock()
-			if s == nil {
-				continue
-			}
 			plain, err := h.Keys.Open(f.D)
 			if err != nil {
 				// Not encrypted with our secret: ignore.
 				continue
 			}
-			s.Deliver(plain)
+			h.mu.Lock()
+			s := h.sessions[f.C]
+			h.mu.Unlock()
+			if s == nil || !s.Alive() {
+				s = h.open(conn, f.C)
+			}
+			if s != nil {
+				s.Deliver(plain)
+			}
 		}
 	}
 }
 
-func (h *Host) open(conn *websocket.Conn, id string) {
-	if id == "" || h.NewSession == nil {
-		return
+func (h *Host) open(conn *websocket.Conn, id string) Session {
+	if !validID(id) || h.NewSession == nil {
+		return nil
 	}
 	send := func(data []byte) error {
 		out, err := json.Marshal(frame{T: "msg", C: id, D: h.Keys.Seal(data)})
@@ -219,6 +233,21 @@ func (h *Host) open(conn *websocket.Conn, id string) {
 		h.sessions[id] = s
 	}
 	h.mu.Unlock()
+	return s
+}
+
+// validID accepts the session ids phones make (hex) and nothing that could
+// break a topic name or a log line.
+func validID(id string) bool {
+	if id == "" || len(id) > 64 {
+		return false
+	}
+	for _, r := range id {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '_') {
+			return false
+		}
+	}
+	return true
 }
 
 func sleep(ctx context.Context, d time.Duration) {

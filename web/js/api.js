@@ -160,6 +160,8 @@ export async function pair(pin) {
 // ------------------------------------------------------------- websocket
 
 let socket = null;
+// Live events received per URI (see refresh).
+const liveEvents = {};
 let nextId = 1;
 const pending = new Map();
 const observed = new Set();
@@ -272,10 +274,13 @@ export function connect() {
       lanFailures++;
       const android = window.LolMobilAndroid;
       if (lanFailures >= 2 && android) {
+        // The app checks with its own connection: companion page if it
+        // reaches the PC, remote access if not (left the PC's Wi-Fi).
+        if (android.lanFailed) {
+          android.lanFailed();
+        }
         const reachable = await companionReachable();
-        // Not on the PC's Wi-Fi (any more): the app switches to remote
-        // access when it has the link.
-        if (!reachable && hasRemoteAccess() && android.retry) {
+        if (!reachable && hasRemoteAccess() && android.retry && !android.lanFailed) {
           android.retry();
           return;
         }
@@ -351,6 +356,8 @@ export const activeBroker = () => (activeLink ? activeLink.url : "");
 function closeLinks() {
   const hostTopic = `${mqttPrefix()}/host`;
   for (const link of links) {
+    clearTimeout(link.probeTimer);
+    clearTimeout(link.presenceTimer);
     if (link === activeLink || link.probing) link.client.publish(hostTopic, frame("close"));
     link.client.onclose = null;
     link.client.close();
@@ -363,22 +370,14 @@ function closeLinks() {
 function connectMqtt() {
   const gen = ++mqttGen;
   closeLinks();
+  redialMs.clear();
   mqttId = randomId();
-  const brokers = getBrokers(DEFAULT_BROKERS);
-  let failed = 0;
-  for (const url of brokers) {
-    dialLink(url, gen).catch(() => {
-      failed++;
-      if (gen === mqttGen && failed === brokers.length && !links.length) {
-        // No broker reachable: try again later.
-        setStore({ connection: "closed" });
-        setTimeout(() => gen === mqttGen && connect(), retryMs);
-        retryMs = Math.min(retryMs * 1.7, 15000);
-      }
-    });
-  }
+  for (const url of getBrokers(DEFAULT_BROKERS)) dialLink(url, gen);
 }
 
+// Dials a broker, and keeps dialing it (with a growing delay) for as long
+// as this connection generation lasts: a broker down at one moment is used
+// again once it is back.
 async function dialLink(url, gen) {
   const prefix = mqttPrefix();
   const client = new MqttClient(url, {
@@ -387,7 +386,14 @@ async function dialLink(url, gen) {
     // Tells the PC this session is over if the phone vanishes.
     will: { topic: `${prefix}/host`, payload: frame("close"), retain: false },
   });
-  await client.connect();
+  try {
+    await client.connect();
+  } catch (e) {
+    if (gen !== mqttGen) return;
+    if (!links.length) setStore({ connection: "closed" });
+    redialLater(url, gen);
+    return;
+  }
   if (gen !== mqttGen) {
     client.close();
     return;
@@ -400,13 +406,28 @@ async function dialLink(url, gen) {
   client.subscribe(`${prefix}/c/${mqttId}`);
   // Retained: tells right away whether the PC is online on this broker.
   client.subscribe(`${prefix}/presence`);
+  // A broker the PC never used has no retained presence: offline there.
+  link.presenceTimer = setTimeout(() => {
+    if (link.known || gen !== mqttGen) return;
+    link.known = true;
+    if (!activeLink && links.every((l) => l.known && !l.online)) hostPresence(false);
+  }, 4000);
   if (store.connection === "closed") setStore({ connection: "connecting" });
+}
+
+function redialLater(url, gen) {
+  const delay = redialMs.get(url) || 3000;
+  redialMs.set(url, Math.min(delay * 2, 60000));
+  setTimeout(() => {
+    if (gen === mqttGen && !links.some((l) => l.url === url)) dialLink(url, gen);
+  }, delay);
 }
 
 function onLinkMessage(link, topic, text) {
   if (topic === `${mqttPrefix()}/presence`) {
     link.online = text === "1";
     link.known = true;
+    clearTimeout(link.presenceTimer);
     if (link === activeLink) {
       if (link.online) {
         // The PC came back on this broker: new session.
@@ -417,6 +438,7 @@ function onLinkMessage(link, topic, text) {
       }
       return;
     }
+    if (!link.online) stopProbe(link);
     if (!activeLink) {
       if (link.online) probeLink(link);
       else if (links.every((l) => l.known && !l.online)) hostPresence(false);
@@ -438,6 +460,7 @@ function onLinkMessage(link, topic, text) {
 }
 
 // Opens a session through this broker and times a ping through the PC.
+// Without an answer in 5 s the session is closed and tried again.
 async function probeLink(link) {
   if (link.probing) return;
   link.probing = true;
@@ -446,22 +469,34 @@ async function probeLink(link) {
   const hostTopic = `${mqttPrefix()}/host`;
   link.client.publish(hostTopic, frame("open"));
   const wire = await seal(remote.key, JSON.stringify({ type: "ping", id: link.pingId }));
+  if (!link.probing || activeLink) return;
   link.client.publish(hostTopic, frame("msg", wire));
+  clearTimeout(link.probeTimer);
+  link.probeTimer = setTimeout(() => {
+    if (!link.probing || activeLink) return;
+    stopProbe(link);
+    if (link.online && links.includes(link)) setTimeout(() => !activeLink && probeLink(link), 1000);
+  }, 5000);
+}
+
+function stopProbe(link) {
+  clearTimeout(link.probeTimer);
+  if (!link.probing) return;
+  link.probing = false;
+  link.buffer = [];
+  link.client.publish(`${mqttPrefix()}/host`, frame("close"));
 }
 
 function activate(link) {
   const hostTopic = `${mqttPrefix()}/host`;
+  clearTimeout(link.probeTimer);
   activeLink = link;
   socket = link.client;
   retryMs = 800;
   sendWire = (wire) => link.client.publish(hostTopic, frame("msg", wire));
   // The slower brokers: free their session on the PC, keep them as standbys.
   for (const other of links) {
-    if (other !== link && other.probing) {
-      other.client.publish(hostTopic, frame("close"));
-      other.probing = false;
-      other.buffer = [];
-    }
+    if (other !== link) stopProbe(other);
   }
   const buffered = link.buffer;
   link.probing = false;
@@ -470,21 +505,30 @@ function activate(link) {
   hostPresence(true);
 }
 
-// The active broker lost the PC or the connection: another one at once.
+// The active broker lost the PC or the connection, or stopped answering:
+// another one at once.
 function switchLink() {
   const old = activeLink;
   activeLink = null;
   sendWire = null;
   for (const [, p] of pending) p.reject(new Error("Connexion perdue"));
   pending.clear();
+  if (old && links.includes(old)) old.client.publish(`${mqttPrefix()}/host`, frame("close"));
   const next = links.find((l) => l !== old && l.online);
   if (next) {
+    clearTimeout(next.probeTimer);
     next.client.publish(`${mqttPrefix()}/host`, frame("open"));
     next.probing = true;
     activate(next);
     return;
   }
-  if (links.some((l) => l.online === false && l.known) && !links.some((l) => !l.known)) {
+  if (old && old.online && links.includes(old)) {
+    // The only broker: try it again from scratch.
+    setStore({ connection: "connecting" });
+    probeLink(old);
+    return;
+  }
+  if (links.length && links.every((l) => l.known && !l.online)) {
     hostPresence(false);
   } else {
     setStore({ connection: "connecting", status: { ...store.status, lcu: false } });
@@ -492,6 +536,8 @@ function switchLink() {
 }
 
 function onLinkClosed(link, gen) {
+  clearTimeout(link.probeTimer);
+  clearTimeout(link.presenceTimer);
   links = links.filter((l) => l !== link);
   if (gen !== mqttGen) return;
   if (link === activeLink) switchLink();
@@ -500,13 +546,40 @@ function onLinkClosed(link, gen) {
     lostConnection();
     return;
   }
-  // Dial this broker again in the background.
-  const delay = redialMs.get(link.url) || 3000;
-  redialMs.set(link.url, Math.min(delay * 2, 60000));
-  setTimeout(() => {
-    if (gen === mqttGen) dialLink(link.url, gen).catch(() => {});
-  }, delay);
+  redialLater(link.url, gen);
 }
+
+// ---- liveness
+//
+// The PC must answer a ping every 15 s (and right away when the app comes
+// back on screen). Otherwise the transport is dead even if it looks open (a
+// half-open socket, a broker that dropped the PC's session): MQTT switches
+// broker, the Wi-Fi and the relay reconnect.
+let heartbeatBusy = false;
+
+export async function checkConnection() {
+  if (heartbeatBusy || store.connection !== "open") return;
+  heartbeatBusy = true;
+  try {
+    await call({ type: "ping" }, 5000);
+  } catch (e) {
+    if (store.connection === "open") transportDead();
+  }
+  heartbeatBusy = false;
+}
+
+function transportDead() {
+  if (mode === "mqtt") {
+    switchLink();
+    return;
+  }
+  const ws = socket;
+  if (ws && ws.close) ws.close();
+}
+
+setInterval(() => {
+  if (typeof document === "undefined" || document.visibilityState === "visible") checkConnection();
+}, 15000);
 
 // ---- through your Cloudflare relay
 
@@ -612,6 +685,9 @@ function handleMessage(msg) {
   switch (msg.type) {
     case "hello": {
       if (isRemoteMode() && msg.lan) rememberLan(msg.lan);
+      // A new session on the PC (after a restart, or one it had to drop)
+      // follows nothing yet: observe again (the PC ignores repeats).
+      if (observed.size) send({ type: "observe", paths: [...observed] });
       const rose = {};
       for (const [k, v] of Object.entries(msg.rose || {})) rose[k] = v;
       setStore({
@@ -627,7 +703,9 @@ function handleMessage(msg) {
       const wasConnected = store.status.lcu;
       const patch = { status: msg };
       if (wasConnected && !msg.lcu) {
+        // The PC says the League client closed: its game data may change.
         patch.lcu = {};
+        patch.lcuEpoch = (store.lcuEpoch || 0) + 1;
       }
       if (!msg.rose) patch.rose = {};
       if (!msg.plugin) patch.carousel = null;
@@ -638,6 +716,7 @@ function handleMessage(msg) {
       setStore({ settings: msg.settings });
       break;
     case "event":
+      if (!msg.snapshot) liveEvents[msg.uri] = (liveEvents[msg.uri] || 0) + 1;
       store.lcu = { ...store.lcu, [msg.uri]: msg.eventType === "Delete" ? null : msg.data };
       store.lcuReceivedAt = { ...store.lcuReceivedAt, [msg.uri]: Date.now() };
       notify();
@@ -653,6 +732,7 @@ function handleMessage(msg) {
     case "notice":
       toast(msg.text, "info");
       break;
+    case "pong":
     case "response": {
       const p = pending.get(msg.id);
       if (p) {
@@ -690,8 +770,8 @@ export function call(message, timeoutMs = 20000) {
 }
 
 // LCU request. Resolves with the body of a 2xx answer, rejects otherwise.
-export async function lcu(method, path, body) {
-  const res = await call({ type: "request", method, path, body });
+export async function lcu(method, path, body, timeoutMs) {
+  const res = await call({ type: "request", method, path, body }, timeoutMs);
   if (res.error || res.status < 200 || res.status > 299) {
     const detail =
       res.error || (res.body && (res.body.message || res.body.errorCode)) || `HTTP ${res.status}`;
@@ -724,20 +804,39 @@ export function observe(paths) {
 }
 
 // Re-read a URI now (e.g. after a request whose change has no event).
+// (An event that arrived while the request was on its way is newer: the
+// answer is then dropped.)
 export async function refresh(path) {
+  const before = liveEvents[path] || 0;
+  let data;
+  let gone = false;
   try {
-    const data = await get(path);
-    store.lcu = { ...store.lcu, [path]: data };
-    store.lcuReceivedAt = { ...store.lcuReceivedAt, [path]: Date.now() };
+    data = await get(path);
   } catch (e) {
-    if (e.status === 404) store.lcu = { ...store.lcu, [path]: null };
+    if (e.status !== 404) return;
+    gone = true;
   }
+  if ((liveEvents[path] || 0) !== before) return;
+  store.lcu = { ...store.lcu, [path]: gone ? null : data };
+  if (!gone) store.lcuReceivedAt = { ...store.lcuReceivedAt, [path]: Date.now() };
   notify();
 }
 
 export async function saveSettings(patch) {
   const res = await call({ type: "settings", ...patch });
   if (res.body) setStore({ settings: res.body });
+}
+
+// Whether the PC companion is at least this version ("dev" builds are).
+export function companionAtLeast(wanted) {
+  const v = String(store.version || "");
+  if (!/^\d/.test(v)) return v !== "";
+  const a = v.split(/[.-]/).map((x) => parseInt(x, 10) || 0);
+  const b = wanted.split(".").map((x) => parseInt(x, 10) || 0);
+  for (let i = 0; i < b.length; i++) {
+    if ((a[i] || 0) !== b[i]) return (a[i] || 0) > b[i];
+  }
+  return true;
 }
 
 export function selectSkin(skin) {

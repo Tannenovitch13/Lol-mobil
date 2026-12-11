@@ -123,7 +123,9 @@ li{margin:6px 0;text-align:left}
 
 // servePairPage shows the QR code and PIN, only on this PC.
 func (s *Server) servePairPage(w http.ResponseWriter, r *http.Request) {
-	if !isLoopback(r) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Security-Policy", "frame-ancestors 'none'")
+	if !localPage(r) {
 		http.Error(w, "Cette page n'est visible que sur le PC", http.StatusForbidden)
 		return
 	}
@@ -156,7 +158,7 @@ func (s *Server) servePairPage(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) servePairQR(w http.ResponseWriter, r *http.Request) {
-	if !isLoopback(r) {
+	if !localPage(r) {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}

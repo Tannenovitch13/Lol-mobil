@@ -14,6 +14,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -47,14 +48,16 @@ type Server struct {
 	clients map[*client]struct{}
 
 	pairMu    sync.Mutex
-	pairFails []time.Time
+	pairFails []pairFail
 
 	readyMu       sync.Mutex
 	readyAccepted bool
+	readyWarned   bool
 
 	// Builds fetches OP.GG / Blitz builds (nil: feature off).
 	Builds        *builds.Service
 	autoBuildMu   sync.Mutex
+	applyMu       sync.Mutex // one build written into the client at a time
 	autoBuildDone string
 	itemsMu       sync.Mutex
 	finalItemIDs  map[int]bool // completed items (client data, per session)
@@ -72,6 +75,16 @@ type client struct {
 	mu       sync.Mutex
 	observed []string
 	closed   bool
+	// Live events sent per URI: a snapshot read before one of them is
+	// older than what the phone has, and is dropped.
+	events map[string]uint64
+}
+
+// eventCount returns how many live events of uri this phone was sent.
+func (c *client) eventCount(uri string) uint64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.events[uri]
 }
 
 var upgrader = websocket.Upgrader{
@@ -86,7 +99,15 @@ var upgrader = websocket.Upgrader{
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/ws", s.serveWS)
-	mux.Handle("/plugin", s.Plugin)
+	mux.Handle("/plugin", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Only the League client (or a local program): a web page open
+		// in the PC's browser must not take the plugin's place.
+		if !clientOrigin(r.Header.Get("Origin")) {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		s.Plugin.ServeHTTP(w, r)
+	}))
 	mux.HandleFunc("/lcu/", s.serveAsset)
 	mux.HandleFunc("/api/info", s.serveInfo)
 	// The page asks this to know whether a relay or the companion serves it.
@@ -123,9 +144,48 @@ func requestToken(r *http.Request) string {
 	return ""
 }
 
+type pairFail struct {
+	ip string
+	at time.Time
+}
+
 func isLoopback(r *http.Request) bool {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	return err == nil && net.ParseIP(host).IsLoopback()
+}
+
+// localPage: a request from the PC itself, to a loopback name. The name
+// check stops other sites from reading the page through DNS rebinding.
+func localPage(r *http.Request) bool {
+	if !isLoopback(r) {
+		return false
+	}
+	host := r.Host
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	host = strings.Trim(host, "[]")
+	return host == "localhost" || net.ParseIP(host).IsLoopback()
+}
+
+// clientOrigin accepts the origins the League client's pages have (or none,
+// for programs): loopback http(s), like Rose's bridge checks.
+func clientOrigin(origin string) bool {
+	if origin == "" {
+		return true
+	}
+	u, err := url.Parse(origin)
+	if err != nil {
+		return false
+	}
+	if u.Scheme == "riot" {
+		return true
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return false
+	}
+	h := u.Hostname()
+	return h == "localhost" || net.ParseIP(h).IsLoopback()
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
@@ -155,9 +215,19 @@ func (s *Server) serveCheck(w http.ResponseWriter, r *http.Request) {
 
 // servePair trades the PIN shown on the PC for the access token. Failed
 // attempts are limited to 5 per 5 minutes.
+// appOrigins may call /api/pair from another origin: the interface bundled
+// in the Android app (any other web page may not).
+var appOrigins = map[string]bool{
+	"http://appassets.androidplatform.net":  true,
+	"https://appassets.androidplatform.net": true,
+}
+
 func (s *Server) servePair(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Access-Control-Allow-Origin", "*")
-	w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
+	if origin := r.Header.Get("Origin"); appOrigins[origin] {
+		w.Header().Set("Access-Control-Allow-Origin", origin)
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
+		w.Header().Set("Vary", "Origin")
+	}
 	if r.Method == http.MethodOptions {
 		return
 	}
@@ -173,23 +243,30 @@ func (s *Server) servePair(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid body"})
 		return
 	}
+	// Wrong codes are limited per device (5 in 5 minutes), and overall, so
+	// that one device trying codes cannot keep the others from pairing.
+	ip, _, _ := net.SplitHostPort(r.RemoteAddr)
 	s.pairMu.Lock()
 	cutoff := time.Now().Add(-5 * time.Minute)
 	kept := s.pairFails[:0]
-	for _, t := range s.pairFails {
-		if t.After(cutoff) {
-			kept = append(kept, t)
+	fromIP := 0
+	for _, f := range s.pairFails {
+		if f.at.After(cutoff) {
+			kept = append(kept, f)
+			if f.ip == ip {
+				fromIP++
+			}
 		}
 	}
 	s.pairFails = kept
-	if len(s.pairFails) >= 5 {
+	if fromIP >= 5 || len(s.pairFails) >= 30 {
 		s.pairMu.Unlock()
 		writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "Trop d'essais, réessaie dans quelques minutes"})
 		return
 	}
 	pin := strings.TrimSpace(body.PIN)
 	if subtle.ConstantTimeCompare([]byte(pin), []byte(s.Cfg.PIN)) != 1 {
-		s.pairFails = append(s.pairFails, time.Now())
+		s.pairFails = append(s.pairFails, pairFail{ip, time.Now()})
 		s.pairMu.Unlock()
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": "Code incorrect"})
 		return
@@ -219,17 +296,14 @@ func (s *Server) serveReadyCheck(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "unknown action"})
 		return
 	}
-	cl := s.LCU.Client()
-	if cl == nil {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "League client not connected"})
-		return
-	}
-	resp, err := cl.Do(r.Context(), http.MethodPost, "/lol-matchmaking/v1/ready-check/"+action, nil)
+	ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
+	defer cancel()
+	response, err := s.answerReadyCheck(ctx, action)
 	if err != nil {
-		writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+		writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error(), "playerResponse": response})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"status": resp.Status})
+	writeJSON(w, http.StatusOK, map[string]any{"playerResponse": response})
 }
 
 // ---------------------------------------------------------------- assets
@@ -238,7 +312,7 @@ func (s *Server) serveReadyCheck(w http.ResponseWriter, r *http.Request) {
 // from the client so the phone needs no internet access.
 func (s *Server) serveAsset(w http.ResponseWriter, r *http.Request) {
 	path := strings.TrimPrefix(r.URL.Path, "/lcu")
-	if !strings.HasPrefix(path, "/lol-game-data/assets/") || strings.Contains(path, "..") {
+	if !strings.HasPrefix(path, "/lol-game-data/assets/") || !safePath(path) || !safePath(r.URL.EscapedPath()) {
 		http.NotFound(w, r)
 		return
 	}
@@ -277,6 +351,19 @@ func (s *Server) serveWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	conn.SetReadLimit(1 << 20)
+	// The pong to the phone's ping (Android service: every 20 s) must not
+	// be dropped while a long message is being written (gorilla's default
+	// gives up after 1 s, and the phone then closes the connection).
+	conn.SetPingHandler(func(data string) error {
+		_ = conn.SetReadDeadline(time.Now().Add(70 * time.Second))
+		_ = conn.WriteControl(websocket.PongMessage, []byte(data), time.Now().Add(10*time.Second))
+		return nil
+	})
+	// We ping every 25 s: no answer for 70 s means the phone is gone.
+	_ = conn.SetReadDeadline(time.Now().Add(70 * time.Second))
+	conn.SetPongHandler(func(string) error {
+		return conn.SetReadDeadline(time.Now().Add(70 * time.Second))
+	})
 	c := s.addClient(false)
 	log.Printf("[Phone] Connected: %s", r.RemoteAddr)
 	go wsWriter(conn, c.send)
@@ -286,6 +373,7 @@ func (s *Server) serveWS(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			break
 		}
+		_ = conn.SetReadDeadline(time.Now().Add(70 * time.Second))
 		c.handle(data)
 	}
 	s.dropClient(c)
@@ -319,14 +407,27 @@ func (r relaySession) Close() {
 	log.Printf("[Phone] Remote phone disconnected")
 }
 
+// Alive is false once nothing can be sent to the phone any more: the
+// transport then starts a new session at its next message.
+func (r relaySession) Alive() bool {
+	r.c.mu.Lock()
+	defer r.c.mu.Unlock()
+	return !r.c.closed
+}
+
 // NewRelaySession registers a phone that joined through the relay. send
 // encrypts and writes one message to it.
 func (s *Server) NewRelaySession(id string, send func([]byte) error) relaySession {
 	c := s.addClient(true)
 	log.Printf("[Phone] Remote phone connected (%s)", id)
 	go func() {
+		// A failed send or a full queue ends this session for good; the
+		// phone's next message starts a new one (hello, then it observes
+		// again) instead of a session that answers nothing.
+		defer s.dropClient(c)
 		for data := range c.send {
 			if err := send(data); err != nil {
+				log.Printf("[Phone] Remote phone unreachable (%v): new session at its next message", err)
 				return
 			}
 		}
@@ -347,6 +448,32 @@ func (c *client) close() {
 func (c *client) sendRaw(data []byte) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.pushLocked(data)
+}
+
+// sendEvent sends a live LCU event and counts it (see events).
+func (c *client) sendEvent(uri string, data []byte) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.events == nil {
+		c.events = map[string]uint64{}
+	}
+	c.events[uri]++
+	c.pushLocked(data)
+}
+
+// sendSnapshot sends a snapshot read when the phone had been sent `before`
+// live events of uri, unless a newer event went out meanwhile.
+func (c *client) sendSnapshot(uri string, before uint64, data []byte) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.events[uri] != before {
+		return
+	}
+	c.pushLocked(data)
+}
+
+func (c *client) pushLocked(data []byte) {
 	if c.closed {
 		return
 	}
@@ -417,6 +544,9 @@ type inbound struct {
 	AutoBuild   *bool   `json:"autoBuild"`
 	BuildSource *string `json:"buildSource"`
 
+	// ready-check: "accept" or "decline"
+	Action string `json:"action"`
+
 	// builds / apply-build
 	Source     string `json:"source"`
 	Position   string `json:"position"`
@@ -450,6 +580,8 @@ func (c *client) handle(data []byte) {
 		go c.handleSelectChroma(msg)
 	case "settings":
 		c.handleSettings(msg)
+	case "ready-check":
+		go c.handleReadyCheck(msg)
 	case "builds":
 		go c.handleBuilds(msg)
 	case "apply-build":
@@ -513,7 +645,7 @@ func (c *client) handleApplyBuild(msg inbound) {
 	if msg.WithSpells != nil {
 		opt.Spells = *msg.WithSpells
 	}
-	out, err := c.s.applyBuild(msg.buildRequest(), msg.BuildIndex, opt)
+	out, err := c.s.applyBuild(msg.buildRequest(), msg.BuildIndex, opt, nil)
 	if err != nil {
 		c.respond(msg.ID, 502, nil, err.Error())
 		return
@@ -525,7 +657,11 @@ func (c *client) handleApplyBuild(msg inbound) {
 	c.respond(msg.ID, status, mustJSON(out), strings.Join(out.Errors, " · "))
 }
 
-func (s *Server) applyBuild(req builds.Request, index int, opt builds.ApplyOptions) (builds.ApplyResult, error) {
+// applyBuild fetches a build and writes it into the client. Writes are done
+// one at a time (they read then change rune pages and item sets); current,
+// when given, is checked just before writing (an automatic build for a
+// champion the player no longer has is skipped).
+func (s *Server) applyBuild(req builds.Request, index int, opt builds.ApplyOptions, current func() bool) (builds.ApplyResult, error) {
 	cl := s.LCU.Client()
 	if cl == nil {
 		return builds.ApplyResult{}, errors.New("Client League non connecté")
@@ -544,6 +680,11 @@ func (s *Server) applyBuild(req builds.Request, index int, opt builds.ApplyOptio
 	}
 	res = s.finalItems(ctx, res)
 	opt.InstallDir = cl.Credentials().InstallDir
+	s.applyMu.Lock()
+	defer s.applyMu.Unlock()
+	if current != nil && !current() {
+		return builds.ApplyResult{}, errSkipped
+	}
 	out := builds.Apply(ctx, cl, res, res.Builds[index], opt)
 	log.Printf("[Builds] %s %s for champion %d: done=%v errors=%v item set=%s (install folder %q)",
 		res.SourceName, res.Builds[index].Label, req.ChampionID, out.Done, out.Errors, out.ItemSet, opt.InstallDir)
@@ -685,19 +826,29 @@ func (s *Server) sendSnapshots(c *client, paths []string) {
 			defer wg.Done()
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
+			before := c.eventCount(p)
 			resp, err := cl.Do(ctx, http.MethodGet, p, nil)
 			if err != nil {
 				return
 			}
 			ev := map[string]any{"type": "event", "uri": p, "snapshot": true}
-			if resp.Status >= 200 && resp.Status < 300 {
+			switch {
+			case resp.Status >= 200 && resp.Status < 300:
 				ev["eventType"] = "Update"
 				ev["data"] = resp.Body
-			} else {
+			case resp.Status == http.StatusNotFound:
 				ev["eventType"] = "Delete"
 				ev["data"] = nil
+			default:
+				// A plugin of the client still starting: the next event
+				// will tell.
+				return
 			}
-			c.sendJSON(ev)
+			data, err := json.Marshal(ev)
+			if err != nil {
+				return
+			}
+			c.sendSnapshot(p, before, data)
 		}(p)
 	}
 	wg.Wait()
@@ -867,6 +1018,9 @@ func (s *Server) statusMessage() map[string]any {
 	}
 }
 
+// errSkipped: an automatic build no longer for the player's champion.
+var errSkipped = errors.New("skipped")
+
 // lanAddresses is LANAddresses (replaced in tests).
 var lanAddresses = LANAddresses
 
@@ -947,6 +1101,7 @@ func (s *Server) OnLCUStatus(cl *lcu.Client) {
 
 // OnLCUEvent relays an LCU event to the phones following its URI.
 func (s *Server) OnLCUEvent(ev lcu.Event) {
+	s.staticData.forget(ev.URI)
 	if ev.URI == "/lol-gameflow/v1/gameflow-phase" {
 		var phase string
 		if ev.EventType == "Delete" || (json.Unmarshal(ev.Data, &phase) == nil && rose.EndsGame(phase)) {
@@ -976,7 +1131,7 @@ func (s *Server) OnLCUEvent(ev lcu.Event) {
 				return
 			}
 		}
-		c.sendRaw(data)
+		c.sendEvent(ev.URI, data)
 	}
 }
 
@@ -988,6 +1143,7 @@ func (s *Server) maybeAutoAccept(ev lcu.Event) {
 	if ev.EventType == "Delete" || json.Unmarshal(ev.Data, &rc) != nil || rc.State != "InProgress" {
 		s.readyMu.Lock()
 		s.readyAccepted = false
+		s.readyWarned = false
 		s.readyMu.Unlock()
 		return
 	}
@@ -1002,14 +1158,19 @@ func (s *Server) maybeAutoAccept(ev lcu.Event) {
 	s.readyAccepted = true
 	s.readyMu.Unlock()
 	go func() {
-		cl := s.LCU.Client()
-		if cl == nil {
-			return
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 		defer cancel()
-		if _, err := cl.Do(ctx, http.MethodPost, "/lol-matchmaking/v1/ready-check/accept", nil); err != nil {
+		if _, err := s.answerReadyCheck(ctx, "accept"); err != nil {
 			log.Printf("[AutoAccept] Failed: %v", err)
+			// Let the next ready check event try again; warn once.
+			s.readyMu.Lock()
+			s.readyAccepted = false
+			warn := !s.readyWarned
+			s.readyWarned = true
+			s.readyMu.Unlock()
+			if warn {
+				s.broadcast(map[string]any{"type": "notice", "text": "Acceptation automatique refusée par le client : accepte à la main"})
+			}
 			return
 		}
 		log.Printf("[AutoAccept] Match accepted")
@@ -1084,7 +1245,15 @@ func (s *Server) maybeAutoBuild(ev lcu.Event) {
 			cancel()
 		}
 		req := builds.Request{Source: source, ChampionID: champion, Position: position, Mode: mode}
-		out, err := s.applyBuild(req, 0, builds.ApplyOptions{Runes: true, Items: true, Spells: true})
+		current := func() bool {
+			s.autoBuildMu.Lock()
+			defer s.autoBuildMu.Unlock()
+			return s.autoBuildDone == key
+		}
+		out, err := s.applyBuild(req, 0, builds.ApplyOptions{Runes: true, Items: true, Spells: true}, current)
+		if errors.Is(err, errSkipped) {
+			return
+		}
 		if err != nil {
 			s.broadcast(map[string]any{"type": "notice", "text": "Build automatique impossible : " + err.Error()})
 			return

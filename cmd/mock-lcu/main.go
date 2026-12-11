@@ -896,6 +896,17 @@ func (m *mock) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		m.currentPg = body["id"].(int)
 		m.emitPages()
 		writeJSON(w, 200, body)
+	case "POST /lol-end-of-game/v1/state/dismiss-stats":
+		if m.phase != "EndOfGame" && m.phase != "WaitingForStats" && m.phase != "PreEndOfGame" {
+			writeJSON(w, 400, map[string]any{"message": "Not in end of game"})
+			return
+		}
+		m.lobby = nil
+		m.emit("/lol-lobby/v2/lobby", nil)
+		m.setPhase("None")
+		w.WriteHeader(204)
+	case "POST /lol-lobby/v2/play-again-decline":
+		w.WriteHeader(204)
 	case "POST /lol-gameflow/v1/reconnect", "POST /lol-lobby/v2/play-again":
 		if p == "/lol-lobby/v2/play-again" {
 			m.makeLobby(m.queueID)

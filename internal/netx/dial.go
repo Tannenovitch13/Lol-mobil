@@ -16,20 +16,31 @@ var publicDNS = []string{"1.1.1.1:53", "8.8.8.8:53", "9.9.9.9:53"}
 
 var dialer = &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
 
-var publicResolver = &net.Resolver{
-	PreferGo: true,
-	Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
-		var last error
-		for _, server := range publicDNS {
+// resolverFor asks one DNS server only.
+func resolverFor(server string) *net.Resolver {
+	return &net.Resolver{
+		PreferGo: true,
+		Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
 			d := net.Dialer{Timeout: 2 * time.Second}
-			c, err := d.DialContext(ctx, network, server)
-			if err == nil {
-				return c, nil
-			}
-			last = err
+			return d.DialContext(ctx, network, server)
+		},
+	}
+}
+
+// lookupPublic resolves host with each public server in turn (a UDP
+// "connection" always succeeds, so a dead server only shows as a timeout).
+func lookupPublic(ctx context.Context, host string) ([]net.IPAddr, error) {
+	var last error
+	for _, server := range publicDNS {
+		c, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+		ips, err := resolverFor(server).LookupIPAddr(c, host)
+		cancel()
+		if err == nil && len(ips) > 0 {
+			return ips, nil
 		}
-		return nil, last
-	},
+		last = err
+	}
+	return nil, last
 }
 
 // DialContext dials like net.Dialer, but when the host name cannot be
@@ -44,9 +55,7 @@ func DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
 	if splitErr != nil || net.ParseIP(host) != nil {
 		return nil, err
 	}
-	lookupCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
-	defer cancel()
-	ips, lookupErr := publicResolver.LookupIPAddr(lookupCtx, host)
+	ips, lookupErr := lookupPublic(ctx, host)
 	if lookupErr != nil || len(ips) == 0 {
 		return nil, err
 	}

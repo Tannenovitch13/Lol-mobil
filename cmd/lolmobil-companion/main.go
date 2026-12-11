@@ -83,6 +83,28 @@ func run() error {
 	if _, err := os.Stat(filepath.Join(filepath.Dir(cfg.Path()), ".paired-once")); errors.Is(err, os.ErrNotExist) {
 		firstRun = true
 	}
+	// Already running (started again from the Start menu): show its pairing
+	// page. Settings given now would be written back over by the running
+	// one, so they are refused.
+	runningPort := cfg.Port
+	if *port != 0 {
+		runningPort = *port
+	}
+	if !*installOnly && alreadyRunning(runningPort) {
+		changes := false
+		flag.Visit(func(f *flag.Flag) {
+			switch f.Name {
+			case "port", "league-path", "pengu-plugins", "reset-pairing", "remote", "brokers", "web-url", "relay":
+				changes = true
+			}
+		})
+		if changes {
+			notifyUser("LolMobil", "LolMobil Companion tourne déjà : quitte-le (icône près de l'horloge) puis relance-le avec ce réglage.")
+			return nil
+		}
+		openBrowser(fmt.Sprintf("http://127.0.0.1:%d/pair", runningPort))
+		return nil
+	}
 	if err := cfg.Update(func(c *config.Config) {
 		if *port != 0 {
 			c.Port = *port

@@ -16,12 +16,29 @@ const MAP_NAMES = {
   21: "Nexus Blitz",
 };
 
+// One request at a time per screen: on a slow network a second tap would
+// only get an error back from the client.
+function useBusy() {
+  const [busy, setBusy] = useState("");
+  const run = async (key, fn) => {
+    if (busy) return undefined;
+    setBusy(String(key));
+    try {
+      return await act(fn);
+    } finally {
+      setBusy("");
+    }
+  };
+  return [busy, run];
+}
+
 function queueLabel(q) {
   if (!q) return "";
   return q.description || q.detailedDescription || q.shortName || q.name || `File ${q.id}`;
 }
 
 function Invitations() {
+  const [busy, run] = useBusy();
   const invites = useLcu("/lol-lobby/v2/received-invitations") || [];
   const pendingInvites = invites.filter((i) => i.state === "Pending");
   if (!pendingInvites.length) return null;
@@ -35,15 +52,19 @@ function Invitations() {
         </div>
         <button
           class="btn small"
+          disabled=${!!busy}
           onClick=${() =>
-            act(lcu("POST", `/lol-lobby/v2/received-invitations/${inv.invitationId}/accept`))}
+            run("join", () => lcu("POST", `/lol-lobby/v2/received-invitations/${inv.invitationId}/accept`).then(() => true))}
         >
-          Rejoindre
+          ${busy === "join" ? "…" : "Rejoindre"}
         </button>
         <button
           class="btn small secondary"
+          disabled=${!!busy}
           onClick=${() =>
-            act(lcu("POST", `/lol-lobby/v2/received-invitations/${inv.invitationId}/decline`))}
+            run("decline", () =>
+              lcu("POST", `/lol-lobby/v2/received-invitations/${inv.invitationId}/decline`).then(() => true)
+            )}
         >
           ✕
         </button>
@@ -99,8 +120,9 @@ async function createPracticeTool() {
   try {
     return await lcu("POST", LOBBY, await practiceToolLobby(`Partie de ${name}`));
   } catch (e) {
-    // Lobby names must be unique on the server.
-    if (!/name/i.test(e.message || "")) throw e;
+    // Lobby names must be unique (HTTP 409; 437: name refused), like the
+    // client reads it.
+    if (e.status !== 409 && e.status !== 437 && !/name/i.test(e.message || "")) throw e;
     const suffix = Math.floor(1000 + Math.random() * 9000);
     return await lcu("POST", LOBBY, await practiceToolLobby(`Partie de ${name} ${suffix}`));
   }
@@ -139,6 +161,7 @@ function watchPhase(seconds = 25) {
 
 export function ModePicker({ onPicked, currentQueueId }) {
   const queues = useData(loadQueues);
+  const [busy, run] = useBusy();
   const [creating, setCreating] = useState(false);
   const groups = useMemo(() => {
     if (!queues) return [];
@@ -146,6 +169,7 @@ export function ModePicker({ onPicked, currentQueueId }) {
     const usable = queues.filter(
       (q) =>
         q.queueAvailability === "Available" &&
+        q.isVisible !== false &&
         !q.isCustom &&
         q.category !== "Custom" &&
         (q.category === "PvP" || q.category === "VersusAi")
@@ -168,8 +192,8 @@ export function ModePicker({ onPicked, currentQueueId }) {
   if (!queues) return html`<p class="error">Impossible de lire la liste des modes de jeu, nouvel essai…</p>`;
 
   const create = async (q) => {
-    const ok = await act(lcu("POST", LOBBY, { queueId: q.id }));
-    if (ok !== undefined) {
+    const ok = await run(q.id, () => lcu("POST", LOBBY, { queueId: q.id }).then(() => true));
+    if (ok) {
       refresh(LOBBY);
       onPicked && onPicked();
     }
@@ -204,6 +228,7 @@ export function ModePicker({ onPicked, currentQueueId }) {
             (q) => html`<button
               key=${q.id}
               class="mode ${q.id === currentQueueId ? "current" : ""}"
+              disabled=${!!busy}
               onClick=${() => create(q)}
             >
               <span>${queueLabel(q)}</span>
@@ -327,6 +352,7 @@ function PositionPicker({ member }) {
 
 function Lobby({ lobby, phase }) {
   const [changing, setChanging] = useState(false);
+  const [busy, run] = useBusy();
   const local = lobby.localMember || {};
   const config = lobby.gameConfig || {};
   const searching = phase === "Matchmaking";
@@ -411,18 +437,22 @@ function Lobby({ lobby, phase }) {
       !custom &&
       html`<button
         class="btn big wide"
-        disabled=${!local.isLeader || lobby.canStartActivity === false}
-        onClick=${() => act(lcu("POST", "/lol-lobby/v2/lobby/matchmaking/search"))}
+        disabled=${!local.isLeader || lobby.canStartActivity === false || !!busy}
+        onClick=${() => run("search", () => lcu("POST", "/lol-lobby/v2/lobby/matchmaking/search").then(() => true))}
       >
-        ${local.isLeader ? "Trouver une partie" : "En attente du chef…"}
+        ${busy === "search" ? "…" : local.isLeader ? "Trouver une partie" : "En attente du chef…"}
       </button>`}
       ${custom &&
       html`<button class="btn big wide" disabled=${!local.isLeader || launching} onClick=${startCustom}>
         ${launching ? "Lancement…" : local.isLeader ? "Lancer la partie" : "En attente du chef…"}
       </button>`}
       ${!searching &&
-      html`<button class="btn secondary wide" onClick=${() => act(lcu("DELETE", LOBBY))}>
-        Quitter le salon
+      html`<button
+        class="btn secondary wide"
+        disabled=${!!busy}
+        onClick=${() => run("leave", () => lcu("DELETE", LOBBY).then(() => true))}
+      >
+        ${busy === "leave" ? "…" : "Quitter le salon"}
       </button>`}
     </div>
     ${inviting && html`<${InviteSheet} lobby=${lobby} onClose=${() => setInviting(false)} />`}

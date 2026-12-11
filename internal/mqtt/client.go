@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -33,6 +34,8 @@ type Options struct {
 type Message struct {
 	Topic   string
 	Payload []byte
+	// Retained: stored by the broker earlier, not just published.
+	Retained bool
 }
 
 // Client is one broker connection.
@@ -143,7 +146,13 @@ func (c *Client) write(p []byte) error {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 	_ = c.conn.SetWriteDeadline(time.Now().Add(15 * time.Second))
-	return c.conn.WriteMessage(websocket.BinaryMessage, p)
+	err := c.conn.WriteMessage(websocket.BinaryMessage, p)
+	if err != nil {
+		// A failed write breaks the connection for good: close it so Run
+		// returns and the caller reconnects.
+		_ = c.conn.Close()
+	}
+	return err
 }
 
 // readPacket returns the next MQTT packet (WebSocket frames may split or
@@ -193,6 +202,10 @@ func (c *Client) Subscribe(topic string) error {
 
 // Publish sends a QoS 0 message.
 func (c *Client) Publish(topic string, payload []byte, retain bool) error {
+	if strings.ContainsAny(topic, "+#\x00") {
+		// Brokers drop the connection for that: refuse it here.
+		return errors.New("invalid topic name")
+	}
 	header := byte(typePublish << 4)
 	if retain {
 		header |= 0x01
@@ -246,7 +259,7 @@ func (c *Client) Run(ctx context.Context, onMessage func(Message)) error {
 			rest = rest[2:]
 			_ = c.write(append([]byte{typePuback << 4, 2}, id...))
 		}
-		onMessage(Message{Topic: topic, Payload: bytes.Clone(rest)})
+		onMessage(Message{Topic: topic, Payload: bytes.Clone(rest), Retained: flags&0x01 != 0})
 	}
 }
 

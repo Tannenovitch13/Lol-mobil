@@ -211,7 +211,39 @@ class MainActivity : AppCompatActivity() {
             val base = Net.firstReachable(candidates, token)
             probing = false
             if (base != null) {
-                main.post { if (mode == Mode.REMOTE) openLan(base, token) }
+                main.post {
+                    if (mode == Mode.REMOTE && System.currentTimeMillis() - lastSwitch > 20_000L) {
+                        lastSwitch = System.currentTimeMillis()
+                        openLan(base, token)
+                    }
+                }
+            }
+        }
+    }
+
+    /** When the page last switched between the Wi-Fi and remote access. */
+    private var lastSwitch = 0L
+
+    /** See WebBridge.lanFailed. */
+    fun lanFailed() {
+        val token = prefs.lanToken ?: return
+        val candidates = prefs.lanCandidates()
+        val secret = prefs.remoteSecret
+        if (probing) return
+        probing = true
+        thread {
+            val base = Net.firstReachable(candidates, token)
+            probing = false
+            main.post {
+                if (mode != Mode.LAN) return@post
+                when {
+                    base != null -> webView.loadUrl("$base/#token=$token")
+                    secret != null && System.currentTimeMillis() - lastSwitch > 20_000L -> {
+                        lastSwitch = System.currentTimeMillis()
+                        openRemote(secret)
+                    }
+                    // Nothing else to try: the page keeps retrying.
+                }
             }
         }
     }

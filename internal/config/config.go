@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"math/big"
 	"os"
 	"path/filepath"
@@ -83,7 +84,17 @@ func Load() (*Config, error) {
 	switch {
 	case err == nil:
 		if err := json.Unmarshal(data, c); err != nil {
-			return nil, fmt.Errorf("config %s is invalid: %w", c.path, err)
+			// A file cut by a crash: the copy kept at the last save, or
+			// start over (phones pair again) rather than not starting.
+			*c = Config{path: c.path}
+			if bak, berr := os.ReadFile(c.path + ".bak"); berr == nil && json.Unmarshal(bak, c) == nil {
+				log.Printf("[Config] %s is invalid (%v): using the backup copy", c.path, err)
+			} else {
+				*c = Config{path: c.path}
+				broken := c.path + ".broken"
+				_ = os.Rename(c.path, broken)
+				log.Printf("[Config] %s is invalid (%v): kept as %s, starting with new settings", c.path, err, broken)
+			}
 		}
 	case errors.Is(err, os.ErrNotExist):
 	default:
@@ -125,11 +136,32 @@ func (c *Config) Save() error {
 	if err != nil {
 		return err
 	}
-	tmp := c.path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+	if err := writeFileSynced(c.path+".tmp", data); err != nil {
 		return err
 	}
-	return os.Rename(tmp, c.path)
+	if err := os.Rename(c.path+".tmp", c.path); err != nil {
+		return err
+	}
+	// A second copy, for a file damaged later (see Load).
+	_ = writeFileSynced(c.path+".bak", data)
+	return nil
+}
+
+// writeFileSynced writes data and waits until it is on disk.
+func writeFileSynced(path string, data []byte) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return err
+	}
+	return f.Close()
 }
 
 // Update changes the config under its lock and saves it.

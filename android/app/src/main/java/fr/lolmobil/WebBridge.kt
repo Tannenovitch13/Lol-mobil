@@ -85,6 +85,16 @@ class WebBridge(private val activity: MainActivity) {
         }
     }
 
+    /**
+     * The page cannot reach the PC on the Wi-Fi. The app checks itself: if
+     * it reaches the PC, the companion's own page is used (this WebView is
+     * the problem); if not, remote access (left the PC's Wi-Fi).
+     */
+    @JavascriptInterface
+    fun lanFailed() {
+        activity.runOnUiThread { activity.lanFailed() }
+    }
+
     @JavascriptInterface
     fun retry() {
         activity.runOnUiThread { activity.openStart() }

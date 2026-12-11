@@ -64,8 +64,12 @@ export function forgetRemoteSecret() {
 // relay) or "static" (the Android app, GitHub...: remote access goes
 // through the public MQTT brokers).
 export async function pageHost() {
+  // The interface bundled in the Android app is never served by anyone.
+  if (location.host === "appassets.androidplatform.net") return "static";
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 3000);
   try {
-    const res = await fetch("/relay-info", { cache: "no-store" });
+    const res = await fetch("/relay-info", { cache: "no-store", signal: ctrl.signal });
     if (res.ok) {
       const info = await res.json();
       if (info && info.app === "lolmobil-relay") return "relay";
@@ -73,6 +77,8 @@ export async function pageHost() {
     }
   } catch (e) {
     /* not ours */
+  } finally {
+    clearTimeout(timer);
   }
   return "static";
 }

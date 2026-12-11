@@ -38,6 +38,32 @@ var readOnlyPrefixes = []string{
 	"/riotclient/region-locale",
 }
 
+// denied are client APIs under the allowed prefixes that the phone never
+// needs and that give away credentials or change how the game starts.
+var denied = []string{
+	"/lol-summoner/v1/current-summoner/jwt",
+	"/lol-lobby/v2/comms/token",
+	"/lol-gameflow/v1/extra-game-client-args",
+	"/lol-gameflow/v1/spectate",
+	"/lol-gameflow/v1/basic-tutorial",
+}
+
+// safePath refuses dot segments, encoded or not, and backslashes: the
+// client could resolve them to a path outside the allowed prefixes.
+func safePath(path string) bool {
+	p := path
+	if i := strings.IndexAny(p, "?#"); i >= 0 {
+		p = p[:i]
+	}
+	lower := strings.ToLower(p)
+	for _, bad := range []string{"..", "%2e", "%2f", "%5c", "\\", "//"} {
+		if strings.Contains(lower, bad) {
+			return false
+		}
+	}
+	return true
+}
+
 func hasPrefix(path string, prefixes []string) bool {
 	for _, p := range prefixes {
 		if strings.HasPrefix(path, p) {
@@ -49,7 +75,7 @@ func hasPrefix(path string, prefixes []string) bool {
 
 // allowed reports whether the phone may send this request to the LCU.
 func allowed(method, path string) bool {
-	if !strings.HasPrefix(path, "/") || strings.Contains(path, "..") {
+	if !strings.HasPrefix(path, "/") || !safePath(path) || hasPrefix(path, denied) {
 		return false
 	}
 	if hasPrefix(path, readWritePrefixes) {

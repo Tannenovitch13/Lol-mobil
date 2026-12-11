@@ -12,6 +12,7 @@ import {
   initConnection,
   isRemoteMode,
   activeBroker,
+  checkConnection,
   toast,
   useLcu,
   useStore,
@@ -238,17 +239,38 @@ function InGame({ phase }) {
   </main>`;
 }
 
+// Leaves the end of game screen like the client does: dismiss the stats,
+// leave the group of the game, close the lobby if one is left.
+async function leavePostgame() {
+  const tries = [
+    lcu("POST", "/lol-end-of-game/v1/state/dismiss-stats"),
+    lcu("POST", "/lol-lobby/v2/play-again-decline"),
+  ];
+  const results = await Promise.allSettled(tries);
+  await lcu("DELETE", "/lol-lobby/v2/lobby").catch(() => {});
+  if (results.every((r) => r.status === "rejected")) throw results[0].reason;
+  return true;
+}
+
 function EndOfGame({ phase }) {
+  const [busy, setBusy] = useState("");
+  const run = async (which, fn) => {
+    if (busy) return;
+    setBusy(which);
+    await act(fn);
+    setBusy("");
+  };
   return html`<main class="center-screen">
     <h2>${phase === "WaitingForStats" ? "En attente des statistiques…" : "Partie terminée"}</h2>
-    <button class="btn wide" onClick=${() => act(lcu("POST", "/lol-lobby/v2/play-again"))}>
-      Rejouer
-    </button>
     <button
-      class="btn secondary wide"
-      onClick=${() => act(lcu("DELETE", "/lol-lobby/v2/lobby").catch(() => {}))}
+      class="btn wide"
+      disabled=${!!busy}
+      onClick=${() => run("again", () => lcu("POST", "/lol-lobby/v2/play-again").then(() => true))}
     >
-      Retour à l'accueil
+      ${busy === "again" ? "…" : "Rejouer"}
+    </button>
+    <button class="btn secondary wide" disabled=${!!busy} onClick=${() => run("home", leavePostgame)}>
+      ${busy === "home" ? "…" : phase === "WaitingForStats" ? "Passer" : "Retour à l'accueil"}
     </button>
   </main>`;
 }
@@ -256,11 +278,14 @@ function EndOfGame({ phase }) {
 function Router() {
   const connection = useStore((s) => s.connection);
   const lcuOk = useStore((s) => s.status.lcu);
+  const lcuEpoch = useStore((s) => s.lcuEpoch);
   const phase = useLcu("/lol-gameflow/v1/gameflow-phase");
 
   useEffect(() => {
-    if (!lcuOk) clearDataCache();
-  }, [lcuOk]);
+    // Only when the PC says the League client closed, not on every network
+    // hiccup (the lists would all download again).
+    if (lcuEpoch) clearDataCache();
+  }, [lcuEpoch]);
 
   if (connection === "unpaired") return isRemoteMode() ? html`<${RemotePairScreen} />` : html`<${PairScreen} />`;
   if (connection === "pc-offline")
@@ -317,6 +342,7 @@ function App() {
     if (connection !== "open") return undefined;
     const resync = () => {
       if (document.visibilityState !== "visible") return;
+      checkConnection();
       for (const path of RESYNC) refresh(path);
     };
     const tick = setInterval(() => {

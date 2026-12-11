@@ -2,9 +2,9 @@ package relay
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
+	"fmt"
+	"hash/fnv"
 	"log"
 	"sync"
 	"time"
@@ -85,21 +85,24 @@ func (h *MQTTHost) Run(ctx context.Context) {
 	wg.Wait()
 }
 
-func randomID(prefix string) string {
-	b := make([]byte, 6)
-	_, _ = rand.Read(b)
-	return prefix + hex.EncodeToString(b)
-}
+// maxSessions bounds the sessions kept per broker; past it, the one idle the
+// longest is closed (never by opening order: that closed live phones).
+const maxSessions = 16
 
 func (h *MQTTHost) runBroker(ctx context.Context, broker string) {
 	prefix := topicPrefix(h.Keys.RoomID)
 	presence := prefix + "/presence"
+	// The same client id at each reconnection: the broker drops the old
+	// connection at once, so its last will ("0") cannot land after our "1".
+	sum := fnv.New32a()
+	_, _ = sum.Write([]byte(broker))
+	clientID := fmt.Sprintf("lmh-%.12s-%08x", h.Keys.RoomID, sum.Sum32())
 	retry := 3 * time.Second
 	logged := false
 	for ctx.Err() == nil {
 		c, err := mqtt.Dial(ctx, mqtt.Options{
 			URL:         broker,
-			ClientID:    randomID("lmh-"),
+			ClientID:    clientID,
 			KeepAlive:   30 * time.Second,
 			WillTopic:   presence,
 			WillPayload: []byte("0"),
@@ -120,34 +123,54 @@ func (h *MQTTHost) runBroker(ctx context.Context, broker string) {
 			c.Close()
 			continue
 		}
+		// Watch our own presence: a stale "0" (an old connection's last
+		// will) is corrected at once.
+		_ = c.Subscribe(presence)
 		_ = c.Publish(presence, []byte("1"), true)
 		log.Printf("[Remote] Remote access ready through %s", broker)
 		h.setConnected(broker, true)
 
-		sessions := map[string]Session{}
-		var order []string
+		type entry struct {
+			s    Session
+			used time.Time
+		}
+		sessions := map[string]*entry{}
 		var smu sync.Mutex
-		open := func(id string) Session {
+		closeSession := func(id string) {
+			smu.Lock()
+			e := sessions[id]
+			delete(sessions, id)
+			smu.Unlock()
+			if e != nil {
+				e.s.Close()
+			}
+		}
+		open := func(id string, fresh bool) Session {
 			smu.Lock()
 			defer smu.Unlock()
-			if s := sessions[id]; s != nil {
-				return s
-			}
-			// Unknown ids cost little, but keep their number bounded.
-			if len(order) >= 16 {
-				oldest := order[0]
-				order = order[1:]
-				if s := sessions[oldest]; s != nil {
-					delete(sessions, oldest)
-					go s.Close()
+			if e := sessions[id]; e != nil {
+				if !fresh && e.s.Alive() {
+					e.used = time.Now()
+					return e.s
 				}
+				delete(sessions, id)
+				go e.s.Close()
+			}
+			if len(sessions) >= maxSessions {
+				idle := ""
+				for k, e := range sessions {
+					if idle == "" || e.used.Before(sessions[idle].used) {
+						idle = k
+					}
+				}
+				go sessions[idle].s.Close()
+				delete(sessions, idle)
 			}
 			topic := prefix + "/c/" + id
 			s := h.NewSession(id, func(data []byte) error {
 				return c.Publish(topic, []byte(h.Keys.Seal(data)), false)
 			})
-			sessions[id] = s
-			order = append(order, id)
+			sessions[id] = &entry{s, time.Now()}
 			return s
 		}
 
@@ -163,41 +186,38 @@ func (h *MQTTHost) runBroker(ctx context.Context, broker string) {
 			}
 		}()
 		err = c.Run(runCtx, func(m mqtt.Message) {
+			if m.Topic == presence {
+				if string(m.Payload) == "0" && ctx.Err() == nil {
+					_ = c.Publish(presence, []byte("1"), true)
+				}
+				return
+			}
+			if m.Retained {
+				// Frames are never retained by phones: someone replaying.
+				return
+			}
 			var f frame
-			if json.Unmarshal(m.Payload, &f) != nil || f.C == "" || len(f.C) > 64 {
+			if json.Unmarshal(m.Payload, &f) != nil || !validID(f.C) {
 				return
 			}
 			switch f.T {
 			case "open":
-				smu.Lock()
-				old := sessions[f.C]
-				delete(sessions, f.C)
-				smu.Unlock()
-				if old != nil {
-					old.Close()
-				}
-				open(f.C)
+				open(f.C, true)
 			case "msg":
 				plain, err := h.Keys.Open(f.D)
 				if err != nil {
 					return
 				}
-				open(f.C).Deliver(plain)
+				open(f.C, false).Deliver(plain)
 			case "close":
-				smu.Lock()
-				s := sessions[f.C]
-				delete(sessions, f.C)
-				smu.Unlock()
-				if s != nil {
-					s.Close()
-				}
+				closeSession(f.C)
 			}
 		})
 
 		stopRun()
 		smu.Lock()
-		for _, s := range sessions {
-			go s.Close()
+		for _, e := range sessions {
+			go e.s.Close()
 		}
 		smu.Unlock()
 		h.setConnected(broker, false)

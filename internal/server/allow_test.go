@@ -1,6 +1,9 @@
 package server
 
-import "testing"
+import (
+	"net/http"
+	"testing"
+)
 
 func TestAllowed(t *testing.T) {
 	cases := []struct {
@@ -37,5 +40,30 @@ func TestMatches(t *testing.T) {
 	}
 	if !observable("/lol-champ-select/v1/session") || observable("/riotclient/auth-token*") {
 		t.Error("observable check wrong")
+	}
+}
+
+func TestAllowedRefusesTricks(t *testing.T) {
+	for _, p := range []string{
+		"/lol-lobby/%2e%2e/lol-rso-auth/v1/authorization/access-token",
+		"/lol-lobby/%2E%2E/process-control/v1/process/quit",
+		"/lol-lobby/..%2fprocess-control",
+		"/lol-lobby\\\\..\\\\x",
+		"/lol-summoner/v1/current-summoner/jwt",
+		"/lol-lobby/v2/comms/token",
+		"/lol-gameflow/v1/extra-game-client-args",
+	} {
+		if allowed(http.MethodGet, p) || allowed(http.MethodPost, p) {
+			t.Errorf("%s allowed", p)
+		}
+	}
+	for _, p := range []string{
+		"/lol-summoner/v1/summoners?name=Ami%20Dispo%23EUW",
+		"/lol-lobby/v2/lobby",
+		"/lol-summoner/v1/current-summoner",
+	} {
+		if !allowed(http.MethodGet, p) {
+			t.Errorf("%s refused", p)
+		}
 	}
 }

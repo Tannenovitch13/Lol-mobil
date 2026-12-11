@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"sync"
+	"time"
 
 	"github.com/tannenovitch13/lol-mobil/internal/lcu"
 )
@@ -21,14 +22,46 @@ var staticFields = map[string][]string{
 	"/lol-perks/v1/perks":                            {"id", "name", "iconPath"},
 	"/lol-perks/v1/styles":                           {"id", "name", "iconPath", "slots", "allowedSubStyles", "defaultSubStyle"},
 	"/lol-game-queues/v1/queues": {"id", "name", "description", "detailedDescription", "shortName", "gameMode",
-		"mapId", "category", "queueAvailability", "isRanked", "showPositionSelector", "isCustom"},
+		"mapId", "category", "queueAvailability", "isRanked", "showPositionSelector", "isCustom", "isVisible"},
 }
 
 type staticCache struct {
 	mu     sync.Mutex
 	client *lcu.Client
-	data   map[string]json.RawMessage
+	data   map[string]staticEntry
 	locks  map[string]*sync.Mutex
+}
+
+type staticEntry struct {
+	data json.RawMessage
+	at   time.Time
+}
+
+// staticMaxAge: game files do not change during a client session, but the
+// queue list does (modes opening, closing, disabled).
+func staticMaxAge(path string) time.Duration {
+	if path == "/lol-game-queues/v1/queues" {
+		return 5 * time.Minute
+	}
+	return 24 * time.Hour
+}
+
+func (c *staticCache) get(path string, cl *lcu.Client) (json.RawMessage, bool) {
+	e, ok := c.data[path]
+	if !ok || c.client != cl || time.Since(e.at) > staticMaxAge(path) {
+		return nil, false
+	}
+	return e.data, true
+}
+
+// forget drops a cached answer (the client said it changed).
+func (c *staticCache) forget(path string) {
+	if _, ok := staticFields[path]; !ok {
+		return
+	}
+	c.mu.Lock()
+	delete(c.data, path)
+	c.mu.Unlock()
 }
 
 // trim keeps the listed fields of every object of a JSON array.
@@ -61,10 +94,10 @@ func (s *Server) static(ctx context.Context, cl *lcu.Client, path string) (json.
 	c.mu.Lock()
 	if c.client != cl {
 		c.client = cl
-		c.data = map[string]json.RawMessage{}
+		c.data = map[string]staticEntry{}
 		c.locks = map[string]*sync.Mutex{}
 	}
-	if data, ok := c.data[path]; ok {
+	if data, ok := c.get(path, cl); ok {
 		c.mu.Unlock()
 		return data, true, nil
 	}
@@ -78,7 +111,7 @@ func (s *Server) static(ctx context.Context, cl *lcu.Client, path string) (json.
 	lock.Lock()
 	defer lock.Unlock()
 	c.mu.Lock()
-	if data, ok := c.data[path]; ok && c.client == cl {
+	if data, ok := c.get(path, cl); ok {
 		c.mu.Unlock()
 		return data, true, nil
 	}
@@ -93,13 +126,17 @@ func (s *Server) static(ctx context.Context, cl *lcu.Client, path string) (json.
 	}
 	data, err := trim(resp.Body, fields)
 	if err != nil {
-		// Unexpected shape: send it untouched rather than failing.
-		data = resp.Body
+		// Unexpected shape: send it untouched rather than failing, and
+		// do not keep it.
+		return resp.Body, true, nil
 	}
-	c.mu.Lock()
-	if c.client == cl {
-		c.data[path] = data
+	// A client still starting answers empty lists: ask again next time.
+	if string(data) != "[]" {
+		c.mu.Lock()
+		if c.client == cl {
+			c.data[path] = staticEntry{data, time.Now()}
+		}
+		c.mu.Unlock()
 	}
-	c.mu.Unlock()
 	return data, true, nil
 }
